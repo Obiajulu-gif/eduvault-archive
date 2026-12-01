@@ -1,6 +1,8 @@
 import { ObjectId } from "mongodb";
+import crypto from "node:crypto";
 import { COLLECTIONS } from "../backend/schemaContracts.js";
 import { isFeatureFlagEnabled } from "../featureFlags.js";
+import { getNotificationDelivery } from "./preferences.js";
 
 // #794: server-side notifications for events a user has to act on or know
 // about. Recipient is always the session user id (`sub`), and every read or
@@ -60,6 +62,9 @@ export const DELIVERY_STATUSES = Object.freeze({
   sent: "sent",
   failed: "failed",
   exhausted: "exhausted",
+  // #976: an optional notification the user opted out of. The record is kept
+  // for audit, but it is set at creation only and never delivered.
+  suppressed: "suppressed",
 });
 
 const MAX_DELIVERY_ERROR_LENGTH = 200;
@@ -93,6 +98,10 @@ export async function notify(db, { recipient, type, dedupeKey, title, message, l
   if (!NOTIFICATION_TYPES[type]) throw new Error(`Unknown notification type: ${type}`);
   if (link !== null && !isInternalLink(link)) throw new Error("Notification link must be an internal path");
 
+  // #976: mandatory types always deliver. An opted-out optional type is still
+  // written, marked suppressed, so the decision stays auditable.
+  const delivery = await getNotificationDelivery(db, recipient, type);
+
   const now = new Date();
   const doc = {
     recipient: String(recipient),
@@ -104,9 +113,11 @@ export async function notify(db, { recipient, type, dedupeKey, title, message, l
     link,
     read: false,
     readAt: null,
+    suppressed: !delivery.deliver,
+    suppressedReason: delivery.deliver ? null : delivery.reason,
     // Delivery tracking (#834): a fresh notification starts pending; state is
     // only ever advanced by recordDeliveryAttempt/retryFailedDelivery.
-    deliveryStatus: DELIVERY_STATUSES.pending,
+    deliveryStatus: delivery.deliver ? DELIVERY_STATUSES.pending : DELIVERY_STATUSES.suppressed,
     attempts: 0,
     lastAttemptAt: null,
     lastError: null,
@@ -141,9 +152,44 @@ export async function notify(db, { recipient, type, dedupeKey, title, message, l
  *
  * @returns {Promise<{ updated: boolean, deliveryStatus: string|null, attempts: number|null }>}
  */
+function buildDeliveryReceipt(notification, { status, error = null, attempt, at = new Date() } = {}) {
+  const recipient = String(notification.recipient);
+  const payload = {
+    notificationId: String(notification._id),
+    recipient,
+    dedupeKey: notification.dedupeKey,
+    type: notification.type,
+    status,
+    attempt,
+    at: at.toISOString(),
+    error: status === DELIVERY_STATUSES.sent ? null : safeDeliveryError(error),
+  };
+  const receiptId = crypto.createHash("sha256").update(JSON.stringify(payload)).digest("hex");
+  return {
+    receiptId,
+    ...payload,
+    createdAt: at,
+  };
+}
+
+async function persistDeliveryReceipt(db, receipt) {
+  const collectionName = COLLECTIONS.notificationDeliveryReceipts || "notification_delivery_receipts";
+  try {
+    await db.collection(collectionName).updateOne(
+      { receiptId: receipt.receiptId },
+      { $setOnInsert: receipt },
+      { upsert: true }
+    );
+  } catch (err) {
+    if (err?.code !== 11000) throw err;
+  }
+  return receipt;
+}
+
 export async function recordDeliveryAttempt(db, id, { recipient, status, error = null } = {}) {
-  if (!ObjectId.isValid(id)) return { updated: false, deliveryStatus: null, attempts: null };
+  if (!ObjectId.isValid(id)) return { updated: false, deliveryStatus: null, attempts: null, receipt: null };
   if (!DELIVERY_STATUSES[status]) throw new Error(`Unknown delivery status: ${status}`);
+  if (status === DELIVERY_STATUSES.suppressed) throw new Error("suppressed is set when a notification is created, not by delivery");
 
   const now = new Date();
   const filter = { _id: new ObjectId(id), ...(recipient ? { recipient: String(recipient) } : {}) };
@@ -164,8 +210,21 @@ export async function recordDeliveryAttempt(db, id, { recipient, status, error =
     .collection(COLLECTIONS.notifications)
     .findOneAndUpdate(filter, update, { returnDocument: "after" });
 
-  if (!updated) return { updated: false, deliveryStatus: null, attempts: null };
-  return { updated: true, deliveryStatus: updated.deliveryStatus, attempts: updated.attempts ?? 0 };
+  if (!updated) return { updated: false, deliveryStatus: null, attempts: null, receipt: null };
+
+  const receipt = buildDeliveryReceipt(updated, {
+    status,
+    error,
+    attempt: updated.attempts ?? 0,
+    at: now,
+  });
+  await persistDeliveryReceipt(db, receipt);
+  await db.collection(COLLECTIONS.notifications).updateOne(
+    { _id: updated._id },
+    { $set: { lastDeliveryReceiptId: receipt.receiptId, updatedAt: now } }
+  );
+
+  return { updated: true, deliveryStatus: updated.deliveryStatus, attempts: updated.attempts ?? 0, receipt };
 }
 
 /**
@@ -197,6 +256,9 @@ export async function retryFailedDelivery(db, id, deliverFn, { recipient, maxAtt
   const doc = await db.collection(COLLECTIONS.notifications).findOne(filter);
   if (!doc) return { outcome: "not_found" };
 
+  if (doc.suppressed === true) {
+    return { outcome: "suppressed", deliveryStatus: DELIVERY_STATUSES.suppressed, attempts: doc.attempts ?? 0 };
+  }
   if (doc.deliveryStatus === DELIVERY_STATUSES.sent) {
     return {
       outcome: "already_sent",
@@ -223,17 +285,19 @@ export async function retryFailedDelivery(db, id, deliverFn, { recipient, maxAtt
       outcome: "sent",
       deliveryStatus: DELIVERY_STATUSES.sent,
       attempts: recorded.attempts ?? previousAttempts + 1,
+      receipt: recorded.receipt ?? null,
     };
   } catch (error) {
     const attempts = previousAttempts + 1;
     const status = attempts >= maxAttempts ? DELIVERY_STATUSES.exhausted : DELIVERY_STATUSES.failed;
-    await recordDeliveryAttempt(db, id, { recipient, status, error });
+    const recorded = await recordDeliveryAttempt(db, id, { recipient, status, error });
     return {
       outcome: status,
       deliveryStatus: status,
       attempts,
       maxAttempts,
       error: safeDeliveryError(error),
+      receipt: recorded.receipt ?? null,
     };
   }
 }
@@ -257,10 +321,12 @@ export async function getDeliveryDiagnostics(db, recipient, { limit = 50 } = {})
   return docs.map((doc) => ({
     id: String(doc._id),
     type: doc.type,
+    dedupeKey: doc.dedupeKey,
     deliveryStatus: doc.deliveryStatus,
     attempts: doc.attempts ?? 0,
     lastAttemptAt: doc.lastAttemptAt ?? null,
     lastError: doc.lastError ?? null,
+    lastDeliveryReceiptId: doc.lastDeliveryReceiptId ?? null,
   }));
 }
 
@@ -331,10 +397,12 @@ export async function notifyWalletRecipient(db, event) {
 
 export async function listNotifications(db, recipient, { unreadOnly = false, limit = 20 } = {}) {
   const col = db.collection(COLLECTIONS.notifications);
-  const filter = { recipient: String(recipient), ...(unreadOnly ? { read: false } : {}) };
+  // Suppressed records are audit-only and never reach the inbox.
+  const visible = { recipient: String(recipient), suppressed: { $ne: true } };
+  const filter = { ...visible, ...(unreadOnly ? { read: false } : {}) };
   const [docs, unreadCount] = await Promise.all([
     col.find(filter).sort({ createdAt: -1 }).limit(limit).toArray(),
-    col.countDocuments({ recipient: String(recipient), read: false }),
+    col.countDocuments({ ...visible, read: false }),
   ]);
   return { notifications: docs.map(toPublic), unreadCount };
 }

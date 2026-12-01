@@ -40,7 +40,9 @@ export function evaluateMaterialSearchAccess(material) {
     return { searchable: false, reason: "legal_tombstone", permanent: true };
   }
   if (material.isDeleted === true) return { searchable: false, reason: "soft_deleted", permanent: false };
-  if (material.archived === true) return { searchable: false, reason: "archived", permanent: false };
+  if (material.archived === true || material.isArchived === true || material.searchVisibility === "hidden") {
+    return { searchable: false, reason: "archived", permanent: false };
+  }
   if (material.visibility !== "public") return { searchable: false, reason: "not_public", permanent: false };
   if (material.creatorSuspended === true) return { searchable: false, reason: "creator_suspended", permanent: false };
   if (RESTRICTED_MODERATION_STATUSES.has(material.moderationStatus)) {
@@ -127,6 +129,29 @@ export async function enqueueMaterialSearchProjection({
   });
 }
 
+export async function enqueueMaterialSearchDeletion({
+  db,
+  material,
+  reason = "material_deleted",
+  session,
+  enqueue,
+  now = new Date(),
+}) {
+  const markedMaterial = {
+    ...material,
+    isDeleted: material?.isDeleted ?? true,
+    archived: material?.archived ?? true,
+  };
+  return enqueueMaterialSearchProjection({
+    db,
+    material: markedMaterial,
+    reason,
+    session,
+    enqueue,
+    now,
+  });
+}
+
 async function latestTombstone(db, materialId) {
   return db.collection(MATERIAL_SEARCH_TOMBSTONE_COLLECTION).findOne({ _id: materialId });
 }
@@ -191,7 +216,7 @@ export async function applyMaterialSearchProjection(db, payload, { now = new Dat
   return { action: result.upsertedCount ? "inserted" : "updated", reason: null, materialId, version };
 }
 
-function diffForMaterial(material, projection) {
+export function diffForMaterial(material, projection) {
   const access = evaluateMaterialSearchAccess(material);
   const version = getMaterialSearchVersion(material);
   if (!access.searchable) {

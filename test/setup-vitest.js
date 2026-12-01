@@ -47,9 +47,13 @@ vi.mock('@/lib/checkout/checkoutIntentStore', () => ({
 }));
 
 // Mock entitlement creation
-vi.mock('@/lib/entitlement', () => ({
-    createEntitlement: vi.fn(async () => ({ success: true })),
-}));
+vi.mock('@/lib/entitlement', async (importOriginal) => {
+    const actual = await importOriginal();
+    return {
+        ...actual,
+        createEntitlement: vi.fn(async () => ({ success: true })),
+    };
+});
 
 // Mock email service
 vi.mock('@/lib/email', () => ({
@@ -62,10 +66,14 @@ vi.mock('@/lib/webhooks/sender', () => ({
 }));
 
 // Mock analytics events
-vi.mock('@/lib/backend/analyticsEvents', () => ({
-    buildAnalyticsEvent: vi.fn(() => ({ eventType: 'purchase' })),
-    recordServerAnalyticsEvent: vi.fn(async () => {}),
-}));
+vi.mock('@/lib/backend/analyticsEvents', async (importOriginal) => {
+    const actual = await importOriginal();
+    return {
+        ...actual,
+        buildAnalyticsEvent: vi.fn((params) => ({ ...actual.buildAnalyticsEvent(params), eventType: params.eventType || 'purchase' })),
+        recordServerAnalyticsEvent: vi.fn(async () => {}),
+    };
+});
 
 // Mock audit ledger
 vi.mock('@/lib/backend/auditLedger', () => ({

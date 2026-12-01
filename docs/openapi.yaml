@@ -23,13 +23,87 @@ components:
 
   schemas:
     Error:
+      description: Problem Details response schema (legacy name retained for references).
+      allOf:
+        - $ref: "#/components/schemas/ProblemDetails"
+
+    LegacyError:
       type: object
+      description: Legacy JSON error envelope retained for endpoints not yet migrated.
       properties:
         error:
           type: string
         details:
           type: object
       required: [error]
+
+    ProblemDetails:
+      type: object
+      required: [type, title, status, detail, instance, code, retryable, recovery, correlationId]
+      properties:
+        type:
+          type: string
+          format: uri
+        title:
+          type: string
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+          description: Safe occurrence summary or remediation guidance. Never includes internal exception details.
+        instance:
+          type: string
+          description: Request path without query parameters.
+        code:
+          type: string
+          enum:
+            - VALIDATION_FAILED
+            - VALIDATION_FIELD
+            - VALIDATION_FILE_TYPE
+            - VALIDATION_FILE_SIZE
+            - VALIDATION_UPLOAD_TOO_LARGE
+            - VALIDATION_RANGE_TOO_LARGE
+            - AUTH_UNAUTHENTICATED
+            - AUTH_SESSION_EXPIRED
+            - AUTH_FORBIDDEN
+            - AUTH_SUSPENDED
+            - ENTITLEMENT_REQUIRED
+            - ENTITLEMENT_PURCHASE_REQUIRED
+            - ENTITLEMENT_UNAVAILABLE
+            - MATERIAL_ARCHIVED
+            - NOT_FOUND
+            - CONFLICT_DUPLICATE
+            - CONFLICT_IDEMPOTENCY_KEY
+            - CONFLICT_STATE
+            - SETTLEMENT_QUOTE_EXPIRED
+            - SETTLEMENT_INSUFFICIENT_FUNDS
+            - SETTLEMENT_TX_FAILED
+            - SETTLEMENT_TIMEOUT
+            - SETTLEMENT_UNAVAILABLE
+            - PAYOUT_PROFILE_INCOMPLETE
+            - PAYOUT_UNAVAILABLE
+            - STORAGE_UPLOAD_FAILED
+            - STORAGE_NOT_FOUND
+            - STORAGE_UNAVAILABLE
+            - STORAGE_QUARANTINED
+            - RATE_LIMITED
+            - INTERNAL
+        retryable:
+          type: boolean
+        recovery:
+          type: string
+        correlationId:
+          type: string
+        error:
+          type: string
+          deprecated: true
+          description: Compatibility alias for older clients; migrate to code and detail.
+        retryAfter:
+          type: integer
+          minimum: 0
+          description: Present on rate-limit responses.
 
     Material:
       type: object
@@ -366,7 +440,7 @@ components:
           type: string
           format: date-time
 
-IncidentInput:
+    IncidentInput:
       type: object
       description: Inputs for the incident impact calculator.
       required: [incidentId, window]
@@ -572,30 +646,288 @@ IncidentInput:
         reason:
           type: string
           description: Present when valid is false
+
+    MarketplaceMaterialsResponse:
+      type: object
+      required: [items, pageSize, paginationType]
+      properties:
+        items:
+          type: array
+          items:
+            type: object
+        pageSize:
+          type: integer
+        hasNextPage:
+          type: boolean
+        nextCursor:
+          type: string
+        page:
+          type: integer
+        total:
+          type: integer
+        totalPages:
+          type: integer
+        paginationType:
+          type: string
+          enum: [cursor, offset]
+        facets:
+          type: object
   responses:
     Unauthorized:
       description: Not authenticated
       content:
-        application/json:
+        application/problem+json:
           schema:
-            $ref: "#/components/schemas/Error"
+            $ref: "#/components/schemas/ProblemDetails"
     BadRequest:
       description: Validation error
       content:
-        application/json:
+        application/problem+json:
           schema:
-            $ref: "#/components/schemas/Error"
+            $ref: "#/components/schemas/ProblemDetails"
     RateLimited:
       description: Toot many requests
       content:
-        application/json:
+        application/problem+json:
           schema:
-            $ref: "#/components/schemas/Error"
+            $ref: "#/components/schemas/ProblemDetails"
 
 security:
   - cookieAuth: []
 
 paths:
+  # --------------------------------------------------------------------------
+  # Notifications (#794/#834/#976/#1105)
+  # --------------------------------------------------------------------------
+  /api/notifications:
+    get:
+      summary: List current user's notifications
+      operationId: listNotifications
+      tags: [Notifications]
+      parameters:
+        - name: unread
+          in: query
+          schema: { type: string, enum: ["true","false"] }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 50, default: 20 }
+      responses:
+        "200":
+          description: Notification inbox
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/NotificationList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    patch:
+      summary: Mark notifications read
+      operationId: markNotificationsRead
+      tags: [Notifications]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                ids:
+                  type: array
+                  items: { type: string }
+                all:
+                  type: boolean
+      responses:
+        "200":
+          description: Updated count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [updated]
+                properties:
+                  updated: { type: integer }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/notifications/preferences:
+    get:
+      summary: List notification preferences
+      operationId: getNotificationPreferences
+      tags: [Notifications]
+      responses:
+        "200":
+          description: Preferences
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [preferences]
+                properties:
+                  preferences:
+                    type: array
+                    items:
+                      type: object
+                      required: [type, enabled, mandatory]
+                      properties:
+                        type: { type: string }
+                        enabled: { type: boolean }
+                        mandatory: { type: boolean }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    put:
+      summary: Update one optional notification preference
+      operationId: putNotificationPreference
+      tags: [Notifications]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [type, enabled]
+              properties:
+                type: { type: string }
+                enabled: { type: boolean }
+      responses:
+        "200":
+          description: Updated preference
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [type, enabled, mandatory]
+                properties:
+                  type: { type: string }
+                  enabled: { type: boolean }
+                  mandatory: { type: boolean }
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/notifications/delivery-receipts:
+    get:
+      summary: List delivery receipts/diagnostics for current user
+      operationId: listNotificationDeliveryReceipts
+      tags: [Notifications]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      responses:
+        "200":
+          description: Delivery diagnostics
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [receipts]
+                properties:
+                  receipts:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id: { type: string }
+                        type: { type: string }
+                        dedupeKey: { type: string }
+                        deliveryStatus: { type: string }
+                        attempts: { type: integer }
+                        lastAttemptAt: { type: [string, "null"], format: date-time }
+                        lastError: { type: [string, "null"] }
+                        lastDeliveryReceiptId: { type: [string, "null"] }
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  # --------------------------------------------------------------------------
+  # Marketplace Discovery & Pagination
+  # --------------------------------------------------------------------------
+  /api/market-materials:
+    get:
+      summary: Retrieve and paginate educational materials with filters and cursor keyset pagination
+      operationId: listMarketplaceMaterials
+      tags: [Marketplace]
+      security: []
+      parameters:
+        - name: cursor
+          in: query
+          description: Base64url encoded cursor for keyset pagination
+          schema:
+            type: string
+        - name: pageSize
+          in: query
+          description: Number of items per page (1-100)
+          schema:
+            type: integer
+            default: 12
+        - name: paginationType
+          in: query
+          description: Pagination strategy (cursor or offset)
+          schema:
+            type: string
+            enum: [cursor, offset]
+            default: cursor
+        - name: sortBy
+          in: query
+          description: Sort ordering
+          schema:
+            type: string
+            enum: [newest, price_asc, price_desc, rating_desc, popular, relevance]
+        - name: search
+          in: query
+          description: Fuzzy text search term
+          schema:
+            type: string
+        - name: subject
+          in: query
+          description: Taxonomy subject filter
+          schema:
+            type: string
+        - name: category
+          in: query
+          description: Taxonomy category filter
+          schema:
+            type: string
+        - name: level
+          in: query
+          description: Educational level filter
+          schema:
+            type: string
+        - name: language
+          in: query
+          description: Language filter
+          schema:
+            type: string
+        - name: minPrice
+          in: query
+          schema:
+            type: number
+        - name: maxPrice
+          in: query
+          schema:
+            type: number
+        - name: minRating
+          in: query
+          schema:
+            type: number
+        - name: includeFacets
+          in: query
+          schema:
+            type: boolean
+      responses:
+        "200":
+          description: Paginated public materials response
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/MarketplaceMaterialsResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "429":
+          $ref: "#/components/responses/RateLimited"
+
   # --------------------------------------------------------------------------
   # Materials
   # --------------------------------------------------------------------------
@@ -613,18 +945,18 @@ paths:
                 type: array
                 items:
                   $ref: "#/components/schemas/Material"
-"401":
+        "401":
           description: Not authenticated
           content:
-            application/json:
+            application/problem+json:
               schema:
-                $ref: "#/components/schemas/Error"
+                $ref: "#/components/schemas/ProblemDetails"
         "429":
           description: Rate limited
           content:
-            application/json:
+            application/problem+json:
               schema:
-                $ref: "#/components/schemas/Error"
+                $ref: "#/components/schemas/ProblemDetails"
 
     post:
       summary: Create a new material listing
@@ -646,9 +978,9 @@ paths:
         "400":
           description: Validation error
           content:
-            application/json:
+            application/problem+json:
               schema:
-                $ref: "#/components/schemas/Error"
+                $ref: "#/components/schemas/ProblemDetails"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "429":
@@ -705,7 +1037,7 @@ paths:
               schema:
                 oneOf:
                   - $ref: "#/components/schemas/MaterialImportResponse"
-                  - $ref: "#/components/schemas/Error"
+                  - $ref: "#/components/schemas/LegacyError"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "429":
