@@ -22,6 +22,13 @@ import { appendCriticalMutation } from '@/lib/backend/auditLedger';
 import { withTelemetryRoute, ACTOR_TYPES } from '@/lib/monitoring/telemetry';
 import { AppError, isAppError } from '@/lib/errors/AppError.js';
 import { renderErrorResponse, renderProblemResponse } from '@/lib/errors/renderErrorResponse.js';
+import {
+  applyRateLimitHeaders,
+  buildBlockedBody,
+  checkoutAbuseController,
+  extractClientIp,
+  verifyCheckoutActor,
+} from '@/lib/checkout/checkoutAbuseControl';
 import { renderUserSafeErrorBody } from '@/lib/errors/userSafeError.js';
 import { getCorrelationId } from '@/lib/errors/correlation.js';
 
@@ -211,7 +218,20 @@ async function handlePost(req) {
       action,
       minRemainingMs,
       buyerAddress: bodyBuyerAddress,
+      creatorAddress,
     } = body;
+    const actorCheck = verifyCheckoutActor({
+      user,
+      claimedWallet: bodyBuyerAddress,
+      requireAuth: false,
+    });
+    if (!actorCheck.ok) {
+      return NextResponse.json(
+        { error: actorCheck.error, code: actorCheck.code, mutation: 'purchase' },
+        { status: actorCheck.status }
+      );
+    }
+
     const sessionBuyerAddress = normalizeBuyerAddress(
       user?.walletAddress || user?.address || user?.id
     );
@@ -239,9 +259,33 @@ async function handlePost(req) {
       );
     }
 
+    const clientIp = extractClientIp(req);
+    const idempotencyKey =
+      body.idempotencyKey || req.headers.get('idempotency-key') || req.headers.get('x-idempotency-key') || undefined;
+    const abuseCtx = {
+      mutation: 'purchase',
+      wallet: buyerAddress,
+      ip: clientIp,
+      target: String(materialId),
+      counterparty: typeof creatorAddress === 'string' ? creatorAddress : undefined,
+      txHash: typeof transactionHash === 'string' ? transactionHash : undefined,
+      idempotencyKey,
+      path: '/api/purchase',
+      method: 'POST',
+    };
+    const abuseDecision = checkoutAbuseController.evaluate(abuseCtx);
+    if (!abuseDecision.allowed) {
+      const blockedRes = NextResponse.json(
+        buildBlockedBody(abuseDecision, 'purchase'),
+        { status: abuseDecision.statusCode || 429 }
+      );
+      return applyRateLimitHeaders(blockedRes, abuseDecision);
+    }
+
     if (action === 'quote') {
       const quote = await createCheckoutQuote(db, { materialId, buyerAddress });
-      return NextResponse.json(
+      checkoutAbuseController.recordOutcome(abuseCtx, true);
+      const quoteRes = NextResponse.json(
         {
           quoteId: quote.quoteId,
           materialId: quote.materialId,
@@ -251,11 +295,16 @@ async function handlePost(req) {
         },
         { status: 201 }
       );
+      return applyRateLimitHeaders(quoteRes, abuseDecision);
     }
 
     if (action === 'validate_quote') {
       if (!quoteId) {
-        return renderProblemResponse("VALIDATION_FIELD", req, "Missing quoteId");
+        checkoutAbuseController.recordOutcome(abuseCtx, false);
+        return applyRateLimitHeaders(
+          renderProblemResponse("VALIDATION_FIELD", req, "Missing quoteId"),
+          abuseDecision
+        );
       }
 
       const clampedBufferMs = Math.min(
@@ -270,10 +319,12 @@ async function handlePost(req) {
       });
 
       if (!validation.fresh) {
-        return renderStaleQuoteResponse(validation, req);
+        checkoutAbuseController.recordOutcome(abuseCtx, false);
+        return applyRateLimitHeaders(renderStaleQuoteResponse(validation, req), abuseDecision);
       }
 
-      return NextResponse.json(
+      checkoutAbuseController.recordOutcome(abuseCtx, true);
+      const validationRes = NextResponse.json(
         {
           fresh: true,
           stale: false,
@@ -287,19 +338,24 @@ async function handlePost(req) {
         },
         { status: 200 }
       );
+      return applyRateLimitHeaders(validationRes, abuseDecision);
     }
 
     const existing = await db.collection('purchases').findOne({ buyerAddress, materialId });
     if (existing && isCompletedPurchaseStatus(existing.status)) {
-      return respondForExistingPurchase(db, existing, { materialId, buyerAddress, paymentCompleted, transactionHash, signedXdr, amount, asset, email });
+      checkoutAbuseController.recordOutcome(abuseCtx, true);
+      const existingRes = await respondForExistingPurchase(db, existing, { materialId, buyerAddress, paymentCompleted, transactionHash, signedXdr, amount, asset, email });
+      return applyRateLimitHeaders(existingRes, abuseDecision);
     }
 
     if (paymentCompleted && !quoteId) {
-      return renderProblemResponse(
+      checkoutAbuseController.recordOutcome(abuseCtx, false);
+      const conflictRes = renderProblemResponse(
         "CONFLICT_STATE",
         req,
         "A valid checkout quote is required. Refresh the listing and try again."
       );
+      return applyRateLimitHeaders(conflictRes, abuseDecision);
     }
 
     let quote = null;
@@ -307,16 +363,18 @@ async function handlePost(req) {
       try {
         quote = await consumeCheckoutQuote(db, { quoteId, materialId, buyerAddress });
       } catch (error) {
+        checkoutAbuseController.recordOutcome(abuseCtx, false);
         const code = error?.code === "QUOTE_EXPIRED"
           ? "SETTLEMENT_QUOTE_EXPIRED"
           : "CONFLICT_STATE";
-        return renderProblemResponse(
+        const quoteErrRes = renderProblemResponse(
           code,
           req,
           code === "SETTLEMENT_QUOTE_EXPIRED"
             ? "Checkout quote expired. Refresh the listing to get a new quote."
             : "Checkout quote is invalid or already used."
         );
+        return applyRateLimitHeaders(quoteErrRes, abuseDecision);
       }
     }
 
@@ -395,10 +453,12 @@ async function handlePost(req) {
       broadcastPurchaseEvent(materialId, purchaseRecord);
     }
 
-    return NextResponse.json(
+    checkoutAbuseController.recordOutcome(abuseCtx, true);
+    const successRes = NextResponse.json(
       { success: paymentCompleted, purchaseId: result.insertedId, purchase: { ...purchaseRecord, _id: result.insertedId }, access },
       { status: paymentCompleted ? 201 : 202 }
     );
+    return applyRateLimitHeaders(successRes, abuseDecision);
   } catch (err) {
     console.error("POST /api/purchase error:", err);
     return renderErrorResponse(
