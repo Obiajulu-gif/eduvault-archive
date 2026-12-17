@@ -13,11 +13,14 @@ import { describe, test, beforeEach } from 'node:test';
 
 import {
   CONFLICT_STATUS,
+  CONFLICT_RESOLUTION_STRATEGY,
   diffDocuments,
   valuesAreEqual,
   resolveConflictThreeWay,
   validateFieldAuthorization,
   buildConflictAuditRecord,
+  buildConflictRollbackPatch,
+  sanitizeClientEditPayload,
   updateWithConflictResolution,
 } from '../../src/lib/backend/conflictResolver.js';
 
@@ -431,6 +434,169 @@ describe('Deterministic Conflict Resolver for Multi-Client Edits', () => {
       assert.equal(audit.resolvedFields.length, 2);
       assert.equal(audit.unresolvedCount, 0);
       assert.ok(audit.timestamp);
+    });
+  });
+
+  // ══════════════════════════════════════════════════════════════════════════════
+  // 6. HARDENED CONCURRENT EDIT INVARIANTS (Issue #1242)
+  // ══════════════════════════════════════════════════════════════════════════════
+  describe('Hardened Concurrent Edit Invariants (Issue #1242)', () => {
+    test('3-way array merge honors explicit removals while keeping concurrent server additions', () => {
+      const base = { ...baseMaterial, tags: ['physics', 'mechanics', 'draft'] };
+      const server = { ...base, tags: ['physics', 'mechanics', 'draft', 'verified'], version: 2 };
+      // Client removed 'draft' and added 'kinematics'
+      const client = { ...base, tags: ['physics', 'mechanics', 'kinematics'] };
+
+      const result = resolveConflictThreeWay({ base, server, client });
+      assert.equal(result.canAutoMerge, true);
+      assert.deepEqual(result.mergedDocument.tags, ['physics', 'mechanics', 'verified', 'kinematics']);
+    });
+
+    test('strips immutable Stellar provenance fields from client write payloads', async () => {
+      const stellarDoc = {
+        ...baseMaterial,
+        chainContractId: 'CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC',
+        chainTxHash: 'a'.repeat(64),
+        chainLedger: 512000,
+      };
+      const collection = createMockCollection([stellarDoc]);
+
+      const outcome = await updateWithConflictResolution(collection, {
+        id: 'mat-comp-101',
+        baseVersion: 1,
+        clientDoc: {
+          ...stellarDoc,
+          title: 'Updated Mechanics',
+          chainContractId: 'CTAMPERED',
+          chainTxHash: 'b'.repeat(64),
+          chainLedger: 999999,
+        },
+        actor: { id: 'creator-alice', role: 'creator' },
+      });
+
+      assert.equal(outcome.status, CONFLICT_STATUS.CLEAN_WRITE);
+      assert.equal(outcome.doc.title, 'Updated Mechanics');
+      assert.equal(outcome.doc.chainContractId, stellarDoc.chainContractId);
+      assert.equal(outcome.doc.chainTxHash, stellarDoc.chainTxHash);
+      assert.equal(outcome.doc.chainLedger, 512000);
+      assert.equal(sanitizeClientEditPayload({ chainContractId: 'X', title: 'Ok' }).chainContractId, undefined);
+    });
+
+    test('blocks creator privilege escalation via deleting privileged fields', async () => {
+      const moderatedDoc = { ...baseMaterial, moderationStatus: 'flagged', quarantineStatus: 'quarantined' };
+      const collection = createMockCollection([moderatedDoc]);
+
+      const clientWithoutPrivileged = { ...moderatedDoc };
+      delete clientWithoutPrivileged.moderationStatus;
+
+      const outcome = await updateWithConflictResolution(collection, {
+        id: 'mat-comp-101',
+        baseVersion: 1,
+        clientDoc: clientWithoutPrivileged,
+        actor: { id: 'creator-alice', role: 'creator' },
+      });
+
+      assert.equal(outcome.status, CONFLICT_STATUS.UNAUTHORIZED);
+      assert.ok(outcome.unauthorizedFields.includes('moderationStatus'));
+    });
+
+    test('re-validates authorization on CAS retry if ownership transferred mid-race', async () => {
+      const collection = createMockCollection([baseMaterial]);
+
+      // Ownership transferred to creator-bob while creator-alice was editing v1
+      await collection.findOneAndUpdate(
+        { _id: 'mat-comp-101', version: 1 },
+        { $set: { userAddress: 'creator-bob', author: 'creator-bob', version: 2 } }
+      );
+
+      const outcome = await updateWithConflictResolution(collection, {
+        id: 'mat-comp-101',
+        baseVersion: 1,
+        clientDoc: { ...baseMaterial, title: 'Alice Late Edit' },
+        actor: { id: 'creator-alice', role: 'creator' },
+        baseDoc: baseMaterial,
+      });
+
+      assert.equal(outcome.status, CONFLICT_STATUS.UNAUTHORIZED);
+      assert.ok(outcome.error.includes('owned by another creator'));
+    });
+
+    test('idempotencyKey prevents duplicate counter delta application on network retry', async () => {
+      const collection = createMockCollection([{ ...baseMaterial, likes: 100 }]);
+
+      // Server concurrently adds +5 -> likes: 105, version: 2
+      await collection.findOneAndUpdate(
+        { _id: 'mat-comp-101', version: 1 },
+        { $set: { likes: 105, version: 2 } }
+      );
+
+      const first = await updateWithConflictResolution(collection, {
+        id: 'mat-comp-101',
+        baseVersion: 1,
+        clientDoc: { ...baseMaterial, likes: 108 },
+        actor: { id: 'creator-alice', role: 'creator' },
+        baseDoc: { ...baseMaterial, likes: 100 },
+        idempotencyKey: 'edit-idem-001',
+      });
+
+      assert.equal(first.status, CONFLICT_STATUS.AUTO_MERGED);
+      assert.equal(first.doc.likes, 113);
+      assert.ok(first.rollbackPatch);
+      assert.equal(first.rollbackPatch.targetVersion, 2);
+      assert.equal(first.rollbackPatch.restoreSet.likes, 105);
+
+      // Network retry replays the exact same request with same idempotencyKey
+      const replay = await updateWithConflictResolution(collection, {
+        id: 'mat-comp-101',
+        baseVersion: 1,
+        clientDoc: { ...baseMaterial, likes: 108 },
+        actor: { id: 'creator-alice', role: 'creator' },
+        baseDoc: { ...baseMaterial, likes: 100 },
+        idempotencyKey: 'edit-idem-001',
+      });
+
+      assert.equal(replay.idempotentReplay, true);
+      assert.equal(replay.doc.likes, 113); // NOT 121!
+      assert.equal(replay.version, 3);
+    });
+
+    test('supports explicit MANUAL_REQUIRED strategy and per-field manualResolutions on retry', async () => {
+      const collection = createMockCollection([
+        { ...baseMaterial, title: 'Server Title', price: 25, version: 2 },
+      ]);
+
+      // 1. MANUAL_REQUIRED forces explicit conflict envelope even on non-critical fields
+      const blocked = await updateWithConflictResolution(collection, {
+        id: 'mat-comp-101',
+        baseVersion: 1,
+        clientDoc: { ...baseMaterial, title: 'Client Title' },
+        actor: { id: 'creator-alice', role: 'creator' },
+        baseDoc: baseMaterial,
+        strategy: CONFLICT_RESOLUTION_STRATEGY.MANUAL_REQUIRED,
+      });
+      assert.equal(blocked.status, CONFLICT_STATUS.CONFLICT_REQUIRES_ACTION);
+      assert.equal(blocked.unresolvedConflicts[0].field, 'title');
+
+      // 2. Retry supplying explicit manualResolutions resolves cleanly
+      const resolved = await updateWithConflictResolution(collection, {
+        id: 'mat-comp-101',
+        baseVersion: 1,
+        clientDoc: { ...baseMaterial, title: 'Client Title' },
+        actor: { id: 'creator-alice', role: 'creator' },
+        baseDoc: baseMaterial,
+        strategy: CONFLICT_RESOLUTION_STRATEGY.MANUAL_REQUIRED,
+        manualResolutions: { title: 'Combined Title' },
+      });
+      assert.equal(resolved.status, CONFLICT_STATUS.AUTO_MERGED);
+      assert.equal(resolved.doc.title, 'Combined Title');
+      assert.equal(resolved.doc.price, 25);
+
+      // 3. Rollback patch captures exact inverse diff
+      const patch = buildConflictRollbackPatch(
+        { ...baseMaterial, title: 'Server Title', price: 25, version: 2 },
+        resolved.doc
+      );
+      assert.equal(patch.restoreSet.title, 'Server Title');
     });
   });
 });
