@@ -107,6 +107,158 @@ export const GATE_ACTIONS = Object.freeze({
   [RISK_LEVELS.CRITICAL]: "block",     // reject the action outright
 });
 
+// SEP-23 StrKey specification (RFC 4648 Base32 + version byte + CRC16-XModem LE)
+const BASE32_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+const BASE32_LOOKUP = Object.freeze(
+  Object.fromEntries([...BASE32_ALPHABET].map((ch, idx) => [ch, idx]))
+);
+const STRKEY_SPECS = Object.freeze({
+  G: { versionByte: 6 << 3, expectedChars: 56, expectedBytes: 35 },  // Ed25519 public key (0x30)
+  C: { versionByte: 2 << 3, expectedChars: 56, expectedBytes: 35 },  // Soroban contract ID (0x10)
+  M: { versionByte: 12 << 3, expectedChars: 69, expectedBytes: 43 }, // Muxed account (0x60)
+});
+
+function crc16XModem(bytes, length) {
+  let crc = 0x0000;
+  for (let i = 0; i < length; i++) {
+    crc ^= bytes[i] << 8;
+    for (let bit = 0; bit < 8; bit++) {
+      crc = (crc & 0x8000) !== 0 ? ((crc << 1) ^ 0x1021) & 0xffff : (crc << 1) & 0xffff;
+    }
+  }
+  return crc;
+}
+
+/**
+ * Cryptographically validates a Stellar SEP-23 StrKey (Base32 alphabet, exact
+ * length, zero-padded trailing bits, version byte, and CRC16-XModem checksum).
+ * Time: O(1) (fixed 56 or 69 chars), Space: O(1) (<= 43 bytes).
+ *
+ * @param {string} address
+ * @param {string[]} [allowedTypes=['G', 'M', 'C']]
+ * @returns {boolean}
+ */
+export function isValidStellarStrKey(address, allowedTypes = ["G", "M", "C"]) {
+  if (typeof address !== "string") return false;
+  const trimmed = address.trim();
+  if (trimmed.length === 0) return false;
+
+  const prefix = trimmed[0];
+  if (!allowedTypes.includes(prefix)) return false;
+  const spec = STRKEY_SPECS[prefix];
+  if (!spec || trimmed.length !== spec.expectedChars) return false;
+
+  const bytes = new Uint8Array(spec.expectedBytes);
+  let bitBuffer = 0;
+  let bitsInBuffer = 0;
+  let byteIndex = 0;
+
+  for (let i = 0; i < trimmed.length; i++) {
+    const val = BASE32_LOOKUP[trimmed[i]];
+    if (val === undefined) return false;
+    bitBuffer = (bitBuffer << 5) | val;
+    bitsInBuffer += 5;
+    if (bitsInBuffer >= 8) {
+      bitsInBuffer -= 8;
+      if (byteIndex >= spec.expectedBytes) return false;
+      bytes[byteIndex++] = (bitBuffer >>> bitsInBuffer) & 0xff;
+      bitBuffer &= (1 << bitsInBuffer) - 1;
+    }
+  }
+
+  // RFC 4648 / SEP-23: unused trailing bits must be zero
+  if (byteIndex !== spec.expectedBytes || bitBuffer !== 0) return false;
+  if (bytes[0] !== spec.versionByte) return false;
+
+  const payloadEnd = spec.expectedBytes - 2;
+  const expectedCrc = crc16XModem(bytes, payloadEnd);
+  const actualCrc = bytes[payloadEnd] | (bytes[payloadEnd + 1] << 8);
+  return expectedCrc === actualCrc;
+}
+
+/**
+ * Optional Stellar-domain explainable risk signals aligned with Stellar
+ * Developer Docs (SEP-23 StrKey, issuer auth flags, trustlines, sequence replays).
+ * Compose via `createRiskScorer({ extraSignals: STELLAR_RISK_SIGNALS })`.
+ */
+export const STELLAR_RISK_SIGNALS = Object.freeze([
+  {
+    id: "stellar_invalid_strkey",
+    weight: 0.30,
+    actions: new Set([
+      HIGH_IMPACT_ACTIONS.PURCHASE_HIGH_VALUE,
+      HIGH_IMPACT_ACTIONS.WALLET_WITHDRAWAL,
+      HIGH_IMPACT_ACTIONS.PROFILE_WALLET_CHANGE,
+    ]),
+    evaluate(ctx) {
+      if (ctx.stellarAddress == null || ctx.stellarAddress === "") return 0;
+      return isValidStellarStrKey(ctx.stellarAddress) ? 0 : 1.0;
+    },
+    explain(_ctx, contribution) {
+      return `Supplied Stellar address failed SEP-23 StrKey validation (G/M/C prefix) (contributed ${fmt(contribution)}).`;
+    },
+  },
+  {
+    id: "stellar_issuer_control_flags",
+    weight: 0.20,
+    actions: new Set([
+      HIGH_IMPACT_ACTIONS.PURCHASE_HIGH_VALUE,
+      HIGH_IMPACT_ACTIONS.PURCHASE_BULK,
+      HIGH_IMPACT_ACTIONS.WALLET_WITHDRAWAL,
+    ]),
+    evaluate(ctx) {
+      const flags = ctx.stellarIssuerFlags;
+      if (!flags || typeof flags !== "object") return 0;
+      if (flags.auth_clawback_enabled === true) return 1.0;
+      if (flags.auth_required === true && ctx.trustlineAuthorized === false) return 0.85;
+      if (flags.auth_revocable === true) return 0.50;
+      return 0;
+    },
+    explain(ctx, contribution) {
+      const flags = ctx.stellarIssuerFlags || {};
+      const active = [];
+      if (flags.auth_clawback_enabled) active.push("auth_clawback_enabled");
+      if (flags.auth_revocable) active.push("auth_revocable");
+      if (flags.auth_required && ctx.trustlineAuthorized === false) active.push("auth_required(unauthorized)");
+      return `Stellar asset issuer flags [${active.join(", ") || "restricted"}] introduce settlement/freeze risk (contributed ${fmt(contribution)}).`;
+    },
+  },
+  {
+    id: "stellar_trustline_missing",
+    weight: 0.20,
+    actions: new Set([
+      HIGH_IMPACT_ACTIONS.PURCHASE_HIGH_VALUE,
+      HIGH_IMPACT_ACTIONS.WALLET_WITHDRAWAL,
+    ]),
+    evaluate(ctx) {
+      const asset = String(ctx.assetCode || "XLM").toUpperCase();
+      if (asset !== "XLM" && ctx.hasTrustline === false) return 1.0;
+      return 0;
+    },
+    explain(ctx, contribution) {
+      return `Target Stellar account lacks a trustline for non-native asset "${ctx.assetCode}" (contributed ${fmt(contribution)}).`;
+    },
+  },
+  {
+    id: "stellar_tx_replay_anomaly",
+    weight: 0.25,
+    actions: null,
+    evaluate(ctx) {
+      if (ctx.stellarSequenceMismatch === true) return 1.0;
+      const failedCount = Number(ctx.recentFailedStellarTxCount ?? 0);
+      if (failedCount >= 5) return 1.0;
+      if (failedCount >= 3) return 0.6;
+      return 0;
+    },
+    explain(ctx, contribution) {
+      if (ctx.stellarSequenceMismatch) {
+        return `Stellar account sequence number mismatch indicates potential transaction replay (contributed ${fmt(contribution)}).`;
+      }
+      return `Account experienced ${ctx.recentFailedStellarTxCount ?? 0} failed Stellar transaction(s) recently (contributed ${fmt(contribution)}).`;
+    },
+  },
+]);
+
 // ---------------------------------------------------------------------------
 // Built-in signals
 // ---------------------------------------------------------------------------
@@ -334,6 +486,79 @@ function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
 }
 
+function validateThresholds(thresholds) {
+  const { medium, high, critical } = thresholds;
+  if (
+    !Number.isFinite(medium) ||
+    !Number.isFinite(high) ||
+    !Number.isFinite(critical) ||
+    !(medium > 0 && medium < high && high < critical && critical <= 1)
+  ) {
+    throw new RangeError(
+      `Invalid risk thresholds: expected 0 < medium (${medium}) < high (${high}) < critical (${critical}) <= 1`
+    );
+  }
+}
+
+/**
+ * Linear-time Top-K selection by descending `contribution` (O(C) time, O(K) space).
+ */
+function selectTopContributors(contributors, k = 3) {
+  const top = [];
+  for (const c of contributors) {
+    if (top.length < k) {
+      top.push(c);
+      top.sort((a, b) => b.contribution - a.contribution);
+    } else if (c.contribution > top[k - 1].contribution) {
+      top[k - 1] = c;
+      top.sort((a, b) => b.contribution - a.contribution);
+    }
+  }
+  return top;
+}
+
+/**
+ * Computes counterfactual explanations in O(C) time and space:
+ * identifies which individual fired signal(s), if mitigated to 0, would drop the
+ * score below the current risk level threshold.
+ */
+function buildCounterfactuals(finalScore, level, contributors, thresholds) {
+  if (level === RISK_LEVELS.LOW || contributors.length === 0) return [];
+
+  const currentFloor =
+    level === RISK_LEVELS.CRITICAL
+      ? thresholds.critical
+      : level === RISK_LEVELS.HIGH
+        ? thresholds.high
+        : thresholds.medium;
+
+  const targetLevel =
+    level === RISK_LEVELS.CRITICAL
+      ? RISK_LEVELS.HIGH
+      : level === RISK_LEVELS.HIGH
+        ? RISK_LEVELS.MEDIUM
+        : RISK_LEVELS.LOW;
+
+  const neededDrop = finalScore - currentFloor;
+  const counterfactuals = [];
+
+  for (const c of contributors) {
+    if (c.contribution > neededDrop && c.contribution > 0) {
+      const projectedScore = clamp(finalScore - c.contribution, 0, 1);
+      counterfactuals.push({
+        signalId: c.signalId,
+        scoreReduction: Number(c.contribution.toFixed(6)),
+        projectedScore: Number(projectedScore.toFixed(6)),
+        projectedLevel: resolveLevel(projectedScore, thresholds),
+        targetLevel,
+        summary: `Mitigating "${c.signalId}" reduces score by ${fmt(c.contribution)} to ${fmt(projectedScore)} (${resolveLevel(projectedScore, thresholds)}).`,
+      });
+    }
+  }
+
+  return counterfactuals;
+}
+
 // ---------------------------------------------------------------------------
 // Scorer factory
 // ---------------------------------------------------------------------------
@@ -341,24 +566,60 @@ function clamp(value, min, max) {
 /**
  * Create a stateless risk scorer.
  *
+ * Pre-indexes signals and normalization factors per action at construction time
+ * so every `score()` invocation runs in O(1) lookup + O(S_a) signal evaluation.
+ *
  * @param {object} [options]
- * @param {typeof DEFAULT_THRESHOLDS} [options.thresholds] - Override level
- *   boundaries.
- * @param {Array}  [options.extraSignals] - Additional custom signal objects
- *   following the same interface as BUILT_IN_SIGNALS entries.
+ * @param {typeof DEFAULT_THRESHOLDS} [options.thresholds] - Override level boundaries.
+ * @param {Array}   [options.extraSignals] - Additional custom signal objects.
+ * @param {boolean} [options.failClosedOnSignalError=false] - When true, failing signals apply a conservative penalty instead of 0.
  *
  * @returns {{ score, listSignals, policyVersion }}
  */
 export function createRiskScorer(options = {}) {
   const thresholds = { ...DEFAULT_THRESHOLDS, ...(options.thresholds || {}) };
+  validateThresholds(thresholds);
+  const failClosedOnSignalError = options.failClosedOnSignalError === true;
   const signals = [...BUILT_IN_SIGNALS, ...(options.extraSignals || [])];
 
-  // Validate custom signals at construction time so errors surface early.
+  // Validate signals and enforce unique IDs at construction time (O(S) time & space).
+  const seenIds = new Set();
   for (const sig of signals) {
     if (typeof sig.id !== "string" || !sig.id) throw new Error(`Signal missing id: ${JSON.stringify(sig)}`);
-    if (typeof sig.weight !== "number" || sig.weight <= 0) throw new Error(`Signal ${sig.id} has invalid weight`);
+    if (seenIds.has(sig.id)) throw new Error(`Duplicate signal id: ${sig.id}`);
+    seenIds.add(sig.id);
+    if (typeof sig.weight !== "number" || !Number.isFinite(sig.weight) || sig.weight <= 0) {
+      throw new Error(`Signal ${sig.id} has invalid weight`);
+    }
     if (typeof sig.evaluate !== "function") throw new Error(`Signal ${sig.id} missing evaluate()`);
     if (typeof sig.explain !== "function") throw new Error(`Signal ${sig.id} missing explain()`);
+  }
+
+  // Pre-index applicable signals + normalization factor per action for O(1) lookup.
+  const actionIndex = new Map();
+  const globalSignals = [];
+  const allKnownActions = new Set(Object.values(HIGH_IMPACT_ACTIONS));
+
+  for (const sig of signals) {
+    if (sig.actions === null || sig.actions === undefined) {
+      globalSignals.push(sig);
+    } else {
+      for (const act of sig.actions) {
+        allKnownActions.add(act);
+      }
+    }
+  }
+
+  function buildActionEntry(list) {
+    const totalWeight = list.reduce((sum, sig) => sum + sig.weight, 0);
+    const normFactor = totalWeight > 1.0 ? 1.0 / totalWeight : 1.0;
+    return { applicableSignals: list, normFactor };
+  }
+
+  const globalEntry = buildActionEntry(globalSignals);
+  for (const act of allKnownActions) {
+    const applicable = signals.filter((sig) => sig.actions === null || sig.actions === undefined || sig.actions.has(act));
+    actionIndex.set(act, buildActionEntry(applicable));
   }
 
   /**
@@ -378,45 +639,50 @@ export function createRiskScorer(options = {}) {
     .slice(0, 12);
 
   /**
-   * Score a single high-impact action.
+   * Score a single high-impact action in O(S_a) time and O(S_a) space.
    *
    * @param {string} action - One of HIGH_IMPACT_ACTIONS values.
    * @param {object} ctx    - Arbitrary context object (enriched by caller).
+   * @param {object} [options]
    *
    * @returns {RiskScoreResult}
    */
-  function score(action, ctx = {}, options = {}) {
-    if (options && options.actor) {
-      assertRiskScoringAuthorized(options.actor);
+  function score(action, ctx = {}, scoreOptions = {}) {
+    if (scoreOptions && scoreOptions.actor) {
+      assertRiskScoringAuthorized(scoreOptions.actor);
     }
     if (typeof action !== "string" || !action) {
       throw new TypeError("action must be a non-empty string");
     }
-    if (typeof ctx !== "object" || ctx === null) {
+    if (typeof ctx !== "object" || ctx === null || Array.isArray(ctx)) {
       throw new TypeError("ctx must be an object");
     }
 
-    const applicableSignals = signals.filter(
-      (sig) => sig.actions === null || sig.actions.has(action)
-    );
-
-    // Normalise weights so they cannot collectively exceed 1.0
-    const totalWeight = applicableSignals.reduce((sum, sig) => sum + sig.weight, 0);
-    const normFactor  = totalWeight > 1.0 ? 1.0 / totalWeight : 1.0;
+    const { applicableSignals, normFactor } = actionIndex.get(action) ?? globalEntry;
 
     const contributors = [];
+    const failedSignals = [];
     let rawScore = 0;
 
     for (const sig of applicableSignals) {
       let raw = 0;
       try {
-        raw = clamp(sig.evaluate(ctx), 0, 1);
+        const evaluated = sig.evaluate(ctx);
+        if (typeof evaluated !== "number" || !Number.isFinite(evaluated)) {
+          throw new Error(`Signal returned non-finite value (${String(evaluated)})`);
+        }
+        raw = clamp(evaluated, 0, 1);
       } catch (err) {
+        failedSignals.push(sig.id);
+        const failPenalty = failClosedOnSignalError ? sig.weight * normFactor : 0;
+        rawScore += failPenalty;
         contributors.push({
           signalId:     sig.id,
           weight:       sig.weight,
-          rawValue:     0,
-          contribution: 0,
+          maxContribution: sig.weight * normFactor,
+          rawValue:     failClosedOnSignalError ? 1 : 0,
+          contribution: failPenalty,
+          shareOfScore: 0,
           error:        err?.message || "evaluation_failed",
           rationale:    `Signal "${sig.id}" evaluation failed: ${err?.message || "error"}`,
         });
@@ -424,31 +690,68 @@ export function createRiskScorer(options = {}) {
       }
       if (raw === 0) continue; // signal did not fire
 
-      const contribution = raw * sig.weight * normFactor;
+      const maxContribution = sig.weight * normFactor;
+      const contribution = raw * maxContribution;
       rawScore += contribution;
+
+      let rationale;
+      try {
+        rationale = String(sig.explain(ctx, contribution));
+      } catch (explainErr) {
+        rationale = `Signal "${sig.id}" fired (contributed ${fmt(contribution)}; explanation fallback: ${explainErr?.message || "error"}).`;
+      }
 
       contributors.push({
         signalId:     sig.id,
         weight:       sig.weight,
+        maxContribution,
         rawValue:     raw,
-        contribution: contribution,
-        rationale:    sig.explain(ctx, contribution),
+        contribution,
+        shareOfScore: 0,
+        rationale,
       });
     }
 
     const finalScore = clamp(rawScore, 0, 1);
-    const level      = resolveLevel(finalScore, thresholds);
+
+    // Populate normalized attribution shares in O(C)
+    if (finalScore > 0) {
+      for (const c of contributors) {
+        c.shareOfScore = Number((c.contribution / finalScore).toFixed(4));
+      }
+    }
+
+    const level = resolveLevel(finalScore, thresholds);
     const retryCount = Number(ctx.retryCount ?? ctx.attemptCount ?? ctx.attempt ?? 0);
-    const retryable  = level !== RISK_LEVELS.CRITICAL;
+    const retryable = level !== RISK_LEVELS.CRITICAL;
+    const degraded = failedSignals.length > 0;
+    const counterfactuals = buildCounterfactuals(finalScore, level, contributors, thresholds);
+
+    const decisionId = crypto
+      .createHash("sha256")
+      .update(
+        JSON.stringify({
+          policyVersion,
+          action,
+          score: finalScore.toFixed(6),
+          signals: contributors.map((c) => `${c.signalId}:${c.contribution.toFixed(6)}`),
+        })
+      )
+      .digest("hex")
+      .slice(0, 16);
 
     return {
+      decisionId,
       action,
       score:          finalScore,
       level,
       gate:           GATE_ACTIONS[level],
       retryable,
       retryCount,
+      degraded,
+      failedSignals,
       contributors,
+      counterfactuals,
       /** Plain-English summary of the top signals for human reviewers. */
       explanation:    buildExplanation(action, finalScore, level, contributors),
       policyVersion,
@@ -479,9 +782,8 @@ function buildExplanation(action, score, level, contributors) {
     return `No risk signals fired for action "${action}". Score: ${fmt(score)} (${level}).`;
   }
 
-  const top = [...contributors]
-    .sort((a, b) => b.contribution - a.contribution)
-    .slice(0, 3);
+  // O(C) top-3 selection instead of O(C log C) full sort
+  const top = selectTopContributors(contributors, 3);
 
   const lines = [
     `Action "${action}" received a risk score of ${fmt(score)} — classified as ${level.toUpperCase()}.`,
@@ -494,6 +796,82 @@ function buildExplanation(action, score, level, contributors) {
   }
 
   return lines.join("\n");
+}
+
+/**
+ * Evaluates an action with bounded retry over async context enrichment
+ * (e.g., Horizon/MongoDB lookups). Enforces actor authorization up-front and
+ * stops immediately on non-retryable errors.
+ */
+export async function evaluateRiskWithRetry({
+  scorer = defaultRiskScorer,
+  action,
+  enrichContext,
+  actor = null,
+  maxRetries = 3,
+  retryDelayMs = 20,
+} = {}) {
+  if (actor) {
+    assertRiskScoringAuthorized(actor);
+  }
+  if (typeof enrichContext !== "function") {
+    throw new TypeError("enrichContext must be a function");
+  }
+
+  const limit = Math.max(1, Number(maxRetries) || 1);
+  let lastError = null;
+
+  for (let attempt = 1; attempt <= limit; attempt++) {
+    try {
+      const ctx = await enrichContext(attempt);
+      return scorer.score(action, { ...ctx, retryCount: attempt - 1 }, actor ? { actor } : {});
+    } catch (err) {
+      if (err instanceof RiskScoringAuthorizationError || err?.retryable === false) {
+        throw err;
+      }
+      lastError = err;
+      if (attempt < limit && retryDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, retryDelayMs * Math.pow(2, attempt - 1)));
+      }
+    }
+  }
+
+  throw lastError;
+}
+
+/**
+ * Authorized versioned risk policy manager supporting O(1) deterministic rollback
+ * to any prior policyVersion (Issue #1270).
+ */
+export function createRiskPolicyManager(initialOptions = {}) {
+  const history = new Map();
+  let active = createRiskScorer(initialOptions);
+  history.set(active.policyVersion, active);
+
+  return Object.freeze({
+    getActive() {
+      return active;
+    },
+    listVersions() {
+      return [...history.keys()];
+    },
+    updatePolicy(nextOptions, actor) {
+      assertRiskScoringAuthorized(actor);
+      const next = createRiskScorer(nextOptions);
+      history.set(next.policyVersion, next);
+      active = next;
+      return active;
+    },
+    rollbackTo(targetVersion, actor) {
+      assertRiskScoringAuthorized(actor);
+      const previous = history.get(targetVersion);
+      if (!previous) {
+        throw new Error(`Unknown risk policy version "${targetVersion}"`);
+      }
+      active = previous;
+      return active;
+    },
+  });
 }
 
 // ---------------------------------------------------------------------------
