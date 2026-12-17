@@ -483,6 +483,88 @@ async function handlePost(request) {
   );
 }
 
+async function handlePost(request) {
+  const user = await getUserFromCookie(request);
+  if (!user) {
+    return renderProblemResponse("AUTH_UNAUTHENTICATED", request, "Authentication required");
+  }
+
+  const userAddress = normalizeBuyerAddress(user.walletAddress || user.address || user.id);
+  if (!userAddress) {
+    return renderProblemResponse("VALIDATION_FIELD", request, "No wallet address on account");
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return renderProblemResponse("VALIDATION_FIELD", request, "Invalid JSON request body");
+  }
+
+  const { token, materialId, requestedBytes, range } = body ?? {};
+  if (!token || typeof token !== 'string') {
+    return renderProblemResponse("VALIDATION_FIELD", request, "Missing signed download token");
+  }
+
+  let requestedRangeStart;
+  let requestedRangeEnd;
+  if (range !== undefined && range !== null && range !== '') {
+    const parsed = parseByteRangeParam(range);
+    if (!parsed.ok) {
+      return renderProblemResponse("VALIDATION_FIELD", request, parsed.message);
+    }
+    requestedRangeStart = parsed.byteRangeStart;
+    requestedRangeEnd = parsed.byteRangeEnd;
+  }
+
+  const verification = verifyCapabilityToken(token, {
+    buyerAddress: userAddress,
+    materialId: materialId || undefined,
+    requestedBytes,
+    requestedRangeStart,
+    requestedRangeEnd,
+  });
+
+  if (!verification.valid) {
+    const status =
+      verification.reason === 'expired'
+        ? 410
+        : verification.reason === 'requested_bytes_exceed_limit' ||
+            verification.reason === 'requested_range_out_of_bounds' ||
+            verification.reason === 'byte_range_exceeds_max'
+          ? 416
+          : 403;
+    return NextResponse.json(
+      {
+        ok: false,
+        authorized: false,
+        error: verification.reason === 'expired'
+          ? 'Download authorization expired'
+          : status === 416
+            ? 'Requested byte range or size exceeds authorized limit'
+            : 'Download authorization rejected',
+      },
+      { status }
+    );
+  }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      authorized: true,
+      materialId: verification.payload.material,
+      capabilityId: verification.payload.jti,
+      maxBytes: verification.payload.maxBytes ?? verification.payload.byteRangeQuota,
+      expiresAt: new Date(verification.payload.exp).toISOString(),
+    },
+    {
+      headers: {
+        'Cache-Control': 'private, no-store',
+      },
+    }
+  );
+}
+
 export const GET = withTelemetryRoute(
   'material.download',
   ACTOR_TYPES.USER,
