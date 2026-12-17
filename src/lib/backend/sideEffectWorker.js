@@ -20,6 +20,7 @@ import {
   SCAN_PROVENANCE_ERROR_CODES,
   ScanProvenanceError,
 } from '../publishing/scanProvenance.js';
+import { runWorkerWithCorrelation } from '../api/correlationPropagation.js';
 
 const WORKER_ID = process.env.WORKER_ID || `worker-${process.pid}`;
 const POLL_INTERVAL_MS = parseInt(process.env.SIDE_EFFECT_POLL_MS || '5000', 10);
@@ -189,26 +190,34 @@ export async function processPreviewIntent(intent) {
 }
 
 export async function processSideEffectIntent(intent, options = {}) {
-  const type = intent.intent?.type;
+  return runWorkerWithCorrelation(
+    {
+      correlationId: intent?.correlationId ?? intent?.intent?.correlationId ?? null,
+      traceparent: intent?.traceparent ?? intent?.intent?.traceparent ?? null,
+    },
+    async () => {
+      const type = intent.intent?.type;
 
-  switch (type) {
-    case 'email':
-      await processEmailIntent(intent);
-      break;
-    case 'webhook':
-      await processWebhookIntent(intent);
-      break;
-    case 'indexer':
-      return processIndexerIntent(intent, options);
-    case 'preview':
-      await processPreviewIntent(intent);
-      break;
-    case 'analytics':
-      await processAnalyticsIntent(intent);
-      break;
-    default:
-      throw new Error(`Unknown side effect type: ${type}`);
-  }
+      switch (type) {
+        case 'email':
+          await processEmailIntent(intent);
+          break;
+        case 'webhook':
+          await processWebhookIntent(intent);
+          break;
+        case 'indexer':
+          return processIndexerIntent(intent, options);
+        case 'preview':
+          await processPreviewIntent(intent);
+          break;
+        case 'analytics':
+          await processAnalyticsIntent(intent);
+          break;
+        default:
+          throw new Error(`Unknown side effect type: ${type}`);
+      }
+    }
+  );
 }
 
 async function renewLease(db, intent) {

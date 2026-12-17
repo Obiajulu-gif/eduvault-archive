@@ -2,6 +2,7 @@ import { getDb } from '../mongodb.js';
 import { v4 as uuidv7 } from 'uuid';
 import { auditLog } from '../api/audit.js';
 import { slidingWindowRateLimit } from '../rateLimit.js';
+import { captureWorkerCorrelationContext } from '../api/correlationPropagation.js';
 
 const OUTBOX_COLLECTION = 'side_effect_outbox';
 
@@ -31,12 +32,15 @@ export async function enqueueSideEffect({
   sourceVersion,
   previousDeliveryId,
   idempotencyKey,
+  correlationId = null,
+  traceparent = null,
   config = DEFAULT_CONFIG,
 }) {
   const database = db || await getDb();
   const now = new Date();
 
   const stableDeliveryId = deliveryId || uuidv7();
+  const trace = captureWorkerCorrelationContext({ correlationId, traceparent });
 
   // If the predecessor was already delivered before this successor was even
   // enqueued (issue #635 — e.g. a very fast worker delivers effect N before
@@ -58,6 +62,8 @@ export async function enqueueSideEffect({
     sourceAggregate,
     sourceId,
     intent,
+    correlationId: trace.correlationId,
+    traceparent: trace.traceparent,
     // Causal ordering support (issue #633): `sourceVersion` is the per-source
     // monotonic version, and `previousDeliveryId` links an effect to the effect
     // that must be observed before it. `predecessorDelivered` gates leasing so
