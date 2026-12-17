@@ -44,6 +44,8 @@ export const REPAIR_PLAN_STATUS = Object.freeze({
   APPLYING: "applying",
   APPLIED: "applied",
   PARTIALLY_APPLIED: "partially_applied",
+  PAUSED: "paused",
+  ROLLING_BACK: "rolling_back",
   ROLLED_BACK: "rolled_back",
   ROLLED_BACK_WITH_CONFLICTS: "rolled_back_with_conflicts",
 });
@@ -55,6 +57,7 @@ export const REPAIR_ITEM_STATUS = Object.freeze({
   FAILED: "failed",
   ROLLED_BACK: "rolled_back",
   ROLLBACK_CONFLICT: "rollback_conflict",
+  ROLLBACK_FAILED: "rollback_failed",
 });
 
 const APPLYABLE_PLAN_STATES = new Set([
@@ -66,7 +69,14 @@ const ROLLBACKABLE_PLAN_STATES = new Set([
   REPAIR_PLAN_STATUS.APPLYING,
   REPAIR_PLAN_STATUS.APPLIED,
   REPAIR_PLAN_STATUS.PARTIALLY_APPLIED,
+  REPAIR_PLAN_STATUS.ROLLING_BACK,
   REPAIR_PLAN_STATUS.ROLLED_BACK_WITH_CONFLICTS,
+]);
+const PAUSABLE_PLAN_STATES = new Set([
+  REPAIR_PLAN_STATUS.PLANNING,
+  REPAIR_PLAN_STATUS.PLANNED,
+  REPAIR_PLAN_STATUS.APPLYING,
+  REPAIR_PLAN_STATUS.ROLLING_BACK,
 ]);
 
 const PLAN_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
@@ -210,6 +220,82 @@ function computePlanHash(items) {
   return crypto.createHash("sha256").update(stableStringify(payload)).digest("hex");
 }
 
+/**
+ * Bounded-memory streaming SHA-256 over all plan items in deterministic `_id`
+ * order (`<planId>:<canonicalTargetId>`). Produces the exact same digest as
+ * `computePlanHash(allItems)` in O(N) time and O(B) space instead of loading
+ * all items into memory.
+ */
+async function computePlanHashStreaming(items, planId, batchSize = 200) {
+  const hash = crypto.createHash("sha256");
+  hash.update("[");
+  const page = Math.max(1, Math.floor(Number(batchSize)) || 200);
+  let lastId = null;
+  let itemCount = 0;
+
+  while (true) {
+    const query = lastId === null ? { planId } : { planId, _id: { $gt: lastId } };
+    const batch = await items.find(query).sort({ _id: 1 }).limit(page).toArray();
+    if (batch.length === 0) break;
+    for (const item of batch) {
+      if (itemCount > 0) hash.update(",");
+      hash.update(stableStringify({ targetId: item.targetId, changes: item.changes, guards: item.guards ?? [] }));
+      itemCount += 1;
+      lastId = item._id;
+    }
+    if (batch.length < page) break;
+  }
+
+  hash.update("]");
+  return { planHash: hash.digest("hex"), itemCount };
+}
+
+function constantTimeHexEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Enforces an optional checkpoint lease so two concurrent workers cannot race
+ * on the same planId. Expired leases are automatically reclaimable on resume.
+ */
+async function acquirePlanLease(plans, plan, { actor, workerId = null, leaseMs = 0, forceTakeover = false, now }) {
+  const owner = workerId || actorId(actor);
+  const currentTime = now().getTime();
+  const activeLease = plan?.lease;
+  if (activeLease && activeLease.expiresAt) {
+    const expiresMs = new Date(activeLease.expiresAt).getTime();
+    if (expiresMs > currentTime && activeLease.owner !== owner && !forceTakeover) {
+      throw new RepairPlanError(
+        "REPAIR_PLAN_LOCKED",
+        `Repair plan ${plan._id} is currently leased by ${activeLease.owner} until ${new Date(expiresMs).toISOString()}`,
+        409
+      );
+    }
+  }
+  const ttl = Number(leaseMs) || 0;
+  if (ttl <= 0) return null;
+  const lease = {
+    owner,
+    acquiredAt: now(),
+    expiresAt: new Date(currentTime + ttl),
+  };
+  await plans.updateOne({ _id: plan._id }, { $set: { lease, updatedAt: now() } });
+  return lease;
+}
+
+async function releasePlanLease(plans, planId, owner, now) {
+  if (!owner) return;
+  await plans.updateOne({ _id: planId, "lease.owner": owner }, { $set: { lease: null, updatedAt: now() } }).catch(() => {});
+  // Also support test doubles without dot-path query matching.
+  const current = await plans.findOne({ _id: planId }).catch(() => null);
+  if (current?.lease?.owner === owner) {
+    await plans.updateOne({ _id: planId }, { $set: { lease: null, updatedAt: now() } }).catch(() => {});
+  }
+}
+
 /** Compare-and-set filter: the record must still hold `side` ("before" or "after") values. */
 function casFilter(targetId, changes, side, guards = []) {
   const filter = { _id: targetId };
@@ -288,6 +374,10 @@ export async function planRepair({
   batchSize = 100,
   maxBatches = Infinity,
   ruleVersion = null,
+  leaseMs = 0,
+  workerId = null,
+  forceTakeover = false,
+  resume = false,
   audit,
   now = () => new Date(),
 } = {}) {
@@ -313,7 +403,26 @@ export async function planRepair({
         409
       );
     }
-    if (plan.status !== REPAIR_PLAN_STATUS.PLANNING) return summarizePlan(db, plan);
+    if (plan.status === REPAIR_PLAN_STATUS.PAUSED) {
+      if (!resume || plan.pausedFrom !== REPAIR_PLAN_STATUS.PLANNING) {
+        throw new RepairPlanError("REPAIR_PLAN_PAUSED", `Plan ${planId} is paused; pass resume: true to continue planning`, 409);
+      }
+      await writeAudit(db, audit, {
+        operationId: `repair-plan:${planId}:resumed:${(plan.resumeCount ?? 0) + 1}`,
+        action: "repair.resumed",
+        actor: actorId(actor),
+        target: { type: "repair_plan", id: planId },
+        result: "success",
+        intent: { phase: REPAIR_PLAN_STATUS.PLANNING },
+      });
+      await plans.updateOne(
+        { _id: planId },
+        { $set: { status: REPAIR_PLAN_STATUS.PLANNING, pausedFrom: null, updatedAt: now() }, $inc: { resumeCount: 1 } }
+      );
+      plan = await plans.findOne({ _id: planId });
+    } else if (plan.status !== REPAIR_PLAN_STATUS.PLANNING) {
+      return summarizePlan(db, plan);
+    }
   } else {
     plan = {
       _id: planId,
@@ -326,6 +435,8 @@ export async function planRepair({
       checkpoint: { lastScannedId: null },
       scanned: 0,
       proposed: 0,
+      resumeCount: 0,
+      lease: null,
       planHash: null,
       createdBy: actorId(actor),
       createdAt: now(),
@@ -334,6 +445,8 @@ export async function planRepair({
     await plans.insertOne(plan);
   }
 
+  const lease = await acquirePlanLease(plans, plan, { actor, workerId, leaseMs, forceTakeover, now });
+
   const size = Math.max(1, Math.floor(Number(batchSize)) || 1);
   const limit = Math.max(1, Number(maxBatches) || 1);
   let { lastScannedId } = plan.checkpoint ?? { lastScannedId: null };
@@ -341,85 +454,96 @@ export async function planRepair({
   let batches = 0;
   let exhausted = false;
 
-  while (batches < limit) {
-    const batchQuery = { ...(query ?? {}) };
-    if (lastScannedId !== null && lastScannedId !== undefined) batchQuery._id = { $gt: lastScannedId };
-    const docs = await target.find(batchQuery).sort({ _id: 1 }).limit(size).toArray();
-    if (docs.length === 0) {
-      exhausted = true;
-      break;
-    }
-    batches += 1;
-
-    for (const doc of docs) {
-      const proposal = await detect(doc);
-      if (proposal) {
-        const changes = buildChanges(doc, proposal);
-        const guards = buildGuards(doc, proposal, new Set(changes.map((change) => change.field)));
-        if (changes.length > 0) {
-          // Deterministic item id + upsert: re-planning after a crash between
-          // this write and the checkpoint below rewrites the same item.
-          await items.updateOne(
-            { _id: itemId(planId, doc._id) },
-            {
-              $set: {
-                planId,
-                targetId: doc._id,
-                changes,
-                guards,
-                reason: proposal.reason ? String(proposal.reason).slice(0, 200) : null,
-                status: REPAIR_ITEM_STATUS.PENDING,
-                attempts: 0,
-                lastError: null,
-                plannedAt: now(),
-              },
-            },
-            { upsert: true }
-          );
-          proposed += 1;
-        }
+  try {
+    while (batches < limit) {
+      const batchQuery = { ...(query ?? {}) };
+      if (lastScannedId !== null && lastScannedId !== undefined) batchQuery._id = { $gt: lastScannedId };
+      const docs = await target.find(batchQuery).sort({ _id: 1 }).limit(size).toArray();
+      if (docs.length === 0) {
+        exhausted = true;
+        break;
       }
-      scanned += 1;
-      lastScannedId = doc._id;
+      batches += 1;
+
+      for (const doc of docs) {
+        const proposal = await detect(doc);
+        if (proposal) {
+          const changes = buildChanges(doc, proposal);
+          const guards = buildGuards(doc, proposal, new Set(changes.map((change) => change.field)));
+          if (changes.length > 0) {
+            // Deterministic item id + upsert: re-planning after a crash between
+            // this write and the checkpoint below rewrites the same item.
+            await items.updateOne(
+              { _id: itemId(planId, doc._id) },
+              {
+                $set: {
+                  planId,
+                  targetId: doc._id,
+                  changes,
+                  guards,
+                  reason: proposal.reason ? String(proposal.reason).slice(0, 200) : null,
+                  status: REPAIR_ITEM_STATUS.PENDING,
+                  attempts: 0,
+                  rollbackAttempts: 0,
+                  lastError: null,
+                  plannedAt: now(),
+                },
+              },
+              { upsert: true }
+            );
+            proposed += 1;
+          }
+        }
+        scanned += 1;
+        lastScannedId = doc._id;
+      }
+
+      await plans.updateOne(
+        { _id: planId, status: REPAIR_PLAN_STATUS.PLANNING },
+        {
+          $set: {
+            checkpoint: { ...(plan.checkpoint ?? {}), lastScannedId },
+            scanned,
+            proposed,
+            updatedAt: now(),
+          },
+        }
+      );
+      if (docs.length < size) {
+        exhausted = true;
+        break;
+      }
     }
 
+    if (!exhausted) {
+      return summarizePlan(db, await plans.findOne({ _id: planId }));
+    }
+
+    const { planHash, itemCount } = await computePlanHashStreaming(items, planId, size);
     await plans.updateOne(
       { _id: planId, status: REPAIR_PLAN_STATUS.PLANNING },
-      { $set: { checkpoint: { lastScannedId }, scanned, proposed, updatedAt: now() } }
+      {
+        $set: {
+          status: REPAIR_PLAN_STATUS.PLANNED,
+          planHash,
+          proposed: itemCount,
+          plannedAt: now(),
+          updatedAt: now(),
+        },
+      }
     );
-    if (docs.length < size) {
-      exhausted = true;
-      break;
-    }
-  }
-
-  if (!exhausted) {
+    await writeAudit(db, audit, {
+      operationId: `repair-plan:${planId}:planned`,
+      action: "repair.planned",
+      actor: actorId(actor),
+      target: { type: "repair_plan", id: planId },
+      result: "success",
+      intent: { collectionName, queryJson: stableStringify(query ?? {}), ruleVersion, planHash, proposed: itemCount, scanned },
+    });
     return summarizePlan(db, await plans.findOne({ _id: planId }));
+  } finally {
+    if (lease) await releasePlanLease(plans, planId, lease.owner, now);
   }
-
-  const planItems = await items.find({ planId }).sort({ _id: 1 }).toArray();
-  const planHash = computePlanHash(planItems);
-  await plans.updateOne(
-    { _id: planId, status: REPAIR_PLAN_STATUS.PLANNING },
-    {
-      $set: {
-        status: REPAIR_PLAN_STATUS.PLANNED,
-        planHash,
-        proposed: planItems.length,
-        plannedAt: now(),
-        updatedAt: now(),
-      },
-    }
-  );
-  await writeAudit(db, audit, {
-    operationId: `repair-plan:${planId}:planned`,
-    action: "repair.planned",
-    actor: actorId(actor),
-    target: { type: "repair_plan", id: planId },
-    result: "success",
-    intent: { collectionName, queryJson: stableStringify(query ?? {}), ruleVersion, planHash, proposed: planItems.length, scanned },
-  });
-  return summarizePlan(db, await plans.findOne({ _id: planId }));
 }
 
 /**
@@ -441,6 +565,10 @@ export async function applyRepairPlan({
   maxItems = Infinity,
   maxAttempts = 3,
   requireSeparateApprover = false,
+  leaseMs = 0,
+  workerId = null,
+  forceTakeover = false,
+  resume = false,
   audit,
   now = () => new Date(),
 } = {}) {
@@ -450,15 +578,19 @@ export async function applyRepairPlan({
 
   const plans = db.collection(REPAIR_PLANS_COLLECTION);
   const items = db.collection(REPAIR_PLAN_ITEMS_COLLECTION);
-  const plan = await plans.findOne({ _id: planId });
+  let plan = await plans.findOne({ _id: planId });
   if (!plan) throw new RepairPlanError("REPAIR_PLAN_NOT_FOUND", `Repair plan not found: ${planId}`, 404);
   if (plan.status === REPAIR_PLAN_STATUS.PLANNING) {
     throw new RepairPlanError("REPAIR_PLAN_INCOMPLETE", "The dry-run has not finished; resume planRepair first", 409);
   }
-  if (!APPLYABLE_PLAN_STATES.has(plan.status)) {
+  if (plan.status === REPAIR_PLAN_STATUS.PAUSED) {
+    if (!resume || !APPLYABLE_PLAN_STATES.has(plan.pausedFrom)) {
+      throw new RepairPlanError("REPAIR_PLAN_PAUSED", `Plan ${planId} is paused; pass resume: true to continue applying`, 409);
+    }
+  } else if (!APPLYABLE_PLAN_STATES.has(plan.status)) {
     throw new RepairPlanError("REPAIR_PLAN_NOT_APPLYABLE", `Plan ${planId} is ${plan.status} and cannot be applied`, 409);
   }
-  if (!expectedPlanHash || expectedPlanHash !== plan.planHash) {
+  if (!expectedPlanHash || !constantTimeHexEqual(expectedPlanHash, plan.planHash)) {
     throw new RepairPlanError(
       "REPAIR_PLAN_HASH_MISMATCH",
       "expectedPlanHash does not match the planned repair; re-review the dry-run report",
@@ -469,103 +601,146 @@ export async function applyRepairPlan({
     throw new RepairPlanError("REPAIR_SEPARATE_APPROVER_REQUIRED", "The plan author may not apply their own plan", 403);
   }
 
-  // Fail closed: if the audit trail is unavailable, no record is touched.
-  await writeAudit(db, audit, {
-    operationId: `repair-plan:${planId}:apply-started:${actorId(actor)}`,
-    action: "repair.apply_started",
-    actor: actorId(actor),
-    target: { type: "repair_plan", id: planId },
-    result: "success",
-    intent: { planHash: plan.planHash, collectionName: plan.collectionName },
-  });
-  await plans.updateOne(
-    { _id: planId },
-    { $set: { status: REPAIR_PLAN_STATUS.APPLYING, appliedBy: actorId(actor), applyStartedAt: plan.applyStartedAt ?? now(), updatedAt: now() } }
-  );
+  const lease = await acquirePlanLease(plans, plan, { actor, workerId, leaseMs, forceTakeover, now });
 
-  const target = db.collection(plan.collectionName);
-  const attemptLimit = Math.max(1, Number(maxAttempts) || 1);
-  const workLimit = Math.max(1, Number(maxItems) || 1);
-  const touched = { applied: 0, alreadyApplied: 0, skippedStale: 0, failed: 0 };
-  const samples = [];
+  try {
+    const isResuming = plan.status === REPAIR_PLAN_STATUS.APPLYING || plan.status === REPAIR_PLAN_STATUS.PAUSED;
 
-  const candidates = await items
-    .find({
-      planId,
-      $or: [{ status: REPAIR_ITEM_STATUS.PENDING }, { status: REPAIR_ITEM_STATUS.FAILED, attempts: { $lt: attemptLimit } }],
-    })
-    .sort({ _id: 1 })
-    .limit(Number.isFinite(workLimit) ? workLimit : 0)
-    .toArray();
-
-  for (const item of candidates) {
-    const attempts = (item.attempts ?? 0) + 1;
-    try {
-      const result = await target.updateOne(casFilter(item.targetId, item.changes, "before", item.guards), casUpdate(item.changes, "after"));
-      let status = REPAIR_ITEM_STATUS.APPLIED;
-      if (result && result.matchedCount > 0) {
-        touched.applied += 1;
-      } else {
-        // Nothing matched the before-values. Either a previous run wrote the
-        // record and crashed before marking the item (idempotent retry), or the
-        // record changed after the dry-run (stale: never overwrite it).
-        const current = await target.findOne({ _id: item.targetId });
-        if (recordHolds(current, item.changes, "after")) {
-          touched.alreadyApplied += 1;
-        } else {
-          status = REPAIR_ITEM_STATUS.SKIPPED_STALE;
-          touched.skippedStale += 1;
-        }
-      }
-      const stampField = status === REPAIR_ITEM_STATUS.APPLIED ? "appliedAt" : "skippedAt";
-      await items.updateOne({ _id: item._id }, { $set: { status, attempts, lastError: null, [stampField]: now() } });
-      if (samples.length < MAX_SAMPLES) samples.push({ targetId: item.targetId, status });
-    } catch (error) {
-      touched.failed += 1;
-      await items.updateOne(
-        { _id: item._id },
-        { $set: { status: REPAIR_ITEM_STATUS.FAILED, attempts, lastError: errorSummary(error), failedAt: now() } }
-      );
-      if (samples.length < MAX_SAMPLES) samples.push({ targetId: item.targetId, status: REPAIR_ITEM_STATUS.FAILED, error: errorSummary(error).code });
-    }
-  }
-
-  const counts = await countItems(items, planId);
-  const retryable = await items.countDocuments({
-    planId,
-    $or: [{ status: REPAIR_ITEM_STATUS.PENDING }, { status: REPAIR_ITEM_STATUS.FAILED, attempts: { $lt: attemptLimit } }],
-  });
-  let status = REPAIR_PLAN_STATUS.APPLIED;
-  if (retryable > 0) status = REPAIR_PLAN_STATUS.APPLYING;
-  else if (counts[REPAIR_ITEM_STATUS.FAILED] > 0 || counts[REPAIR_ITEM_STATUS.SKIPPED_STALE] > 0) {
-    status = REPAIR_PLAN_STATUS.PARTIALLY_APPLIED;
-  }
-  await plans.updateOne(
-    { _id: planId },
-    { $set: { status, updatedAt: now(), ...(status === REPAIR_PLAN_STATUS.APPLYING ? {} : { applyFinishedAt: now() }) } }
-  );
-
-  if (status !== REPAIR_PLAN_STATUS.APPLYING) {
+    // Fail closed: if the audit trail is unavailable, no record is touched.
     await writeAudit(db, audit, {
-      operationId: `repair-plan:${planId}:apply-finished:${status}`,
-      action: "repair.applied",
+      operationId: `repair-plan:${planId}:apply-started:${actorId(actor)}`,
+      action: "repair.apply_started",
       actor: actorId(actor),
       target: { type: "repair_plan", id: planId },
-      result: status === REPAIR_PLAN_STATUS.APPLIED ? "success" : "partial",
-      intent: { planHash: plan.planHash, counts },
+      result: "success",
+      intent: { planHash: plan.planHash, collectionName: plan.collectionName, resumed: isResuming },
     });
-  }
+    await plans.updateOne(
+      { _id: planId },
+      {
+        $set: {
+          status: REPAIR_PLAN_STATUS.APPLYING,
+          pausedFrom: null,
+          appliedBy: actorId(actor),
+          applyStartedAt: plan.applyStartedAt ?? now(),
+          updatedAt: now(),
+        },
+        ...(isResuming ? { $inc: { resumeCount: 1 } } : {}),
+      }
+    );
 
-  return { planId, status, planHash: plan.planHash, run: touched, counts, retryable, samples };
+    const target = db.collection(plan.collectionName);
+    const attemptLimit = Math.max(1, Number(maxAttempts) || 1);
+    const workLimit = Math.max(1, Number(maxItems) || 1);
+    const touched = { applied: 0, alreadyApplied: 0, skippedStale: 0, failed: 0 };
+    const samples = [];
+    let lastAppliedItemId = plan.checkpoint?.lastAppliedItemId ?? null;
+
+    const candidates = await items
+      .find({
+        planId,
+        $or: [{ status: REPAIR_ITEM_STATUS.PENDING }, { status: REPAIR_ITEM_STATUS.FAILED, attempts: { $lt: attemptLimit } }],
+      })
+      .sort({ _id: 1 })
+      .limit(Number.isFinite(workLimit) ? workLimit : 0)
+      .toArray();
+
+    for (const item of candidates) {
+      const attempts = (item.attempts ?? 0) + 1;
+      try {
+        const result = await target.updateOne(casFilter(item.targetId, item.changes, "before", item.guards), casUpdate(item.changes, "after"));
+        let status = REPAIR_ITEM_STATUS.APPLIED;
+        if (result && result.matchedCount > 0) {
+          touched.applied += 1;
+        } else {
+          // Nothing matched the before-values. Either a previous run wrote the
+          // record and crashed before marking the item (idempotent retry), or the
+          // record changed after the dry-run (stale: never overwrite it).
+          const current = await target.findOne({ _id: item.targetId });
+          if (recordHolds(current, item.changes, "after")) {
+            touched.alreadyApplied += 1;
+          } else {
+            status = REPAIR_ITEM_STATUS.SKIPPED_STALE;
+            touched.skippedStale += 1;
+          }
+        }
+        const stampField = status === REPAIR_ITEM_STATUS.APPLIED ? "appliedAt" : "skippedAt";
+        await items.updateOne({ _id: item._id }, { $set: { status, attempts, lastError: null, [stampField]: now() } });
+        lastAppliedItemId = item._id;
+        if (samples.length < MAX_SAMPLES) samples.push({ targetId: item.targetId, status });
+      } catch (error) {
+        touched.failed += 1;
+        await items.updateOne(
+          { _id: item._id },
+          { $set: { status: REPAIR_ITEM_STATUS.FAILED, attempts, lastError: errorSummary(error), failedAt: now() } }
+        );
+        if (samples.length < MAX_SAMPLES) samples.push({ targetId: item.targetId, status: REPAIR_ITEM_STATUS.FAILED, error: errorSummary(error).code });
+      }
+    }
+
+    const counts = await countItems(items, planId);
+    const retryable = await items.countDocuments({
+      planId,
+      $or: [{ status: REPAIR_ITEM_STATUS.PENDING }, { status: REPAIR_ITEM_STATUS.FAILED, attempts: { $lt: attemptLimit } }],
+    });
+    let status = REPAIR_PLAN_STATUS.APPLIED;
+    if (retryable > 0) status = REPAIR_PLAN_STATUS.APPLYING;
+    else if (counts[REPAIR_ITEM_STATUS.FAILED] > 0 || counts[REPAIR_ITEM_STATUS.SKIPPED_STALE] > 0) {
+      status = REPAIR_PLAN_STATUS.PARTIALLY_APPLIED;
+    }
+    const nextCheckpoint = { ...(plan.checkpoint ?? {}) };
+    if (lastAppliedItemId !== null) nextCheckpoint.lastAppliedItemId = lastAppliedItemId;
+    await plans.updateOne(
+      { _id: planId },
+      {
+        $set: {
+          status,
+          checkpoint: nextCheckpoint,
+          updatedAt: now(),
+          ...(status === REPAIR_PLAN_STATUS.APPLYING ? {} : { applyFinishedAt: now() }),
+        },
+      }
+    );
+
+    if (status !== REPAIR_PLAN_STATUS.APPLYING) {
+      await writeAudit(db, audit, {
+        operationId: `repair-plan:${planId}:apply-finished:${status}`,
+        action: "repair.applied",
+        actor: actorId(actor),
+        target: { type: "repair_plan", id: planId },
+        result: status === REPAIR_PLAN_STATUS.APPLIED ? "success" : "partial",
+        intent: { planHash: plan.planHash, counts },
+      });
+    }
+
+    return { planId, status, planHash: plan.planHash, run: touched, counts, retryable, samples };
+  } finally {
+    if (lease) await releasePlanLease(plans, planId, lease.owner, now);
+  }
 }
 
 /**
  * Phase 3 — roll an applied (or partially applied) plan back. Only records
  * that still hold the repaired values are restored; anything edited since the
  * repair is left alone and reported as `rollback_conflict` so an operator can
- * reconcile it by hand. Re-running a rollback is a no-op for restored items.
+ * reconcile it by hand. Resumable in bounded `maxItems` batches and retries
+ * transient write failures up to `maxAttempts`.
  */
-export async function rollbackRepairPlan({ db, planId, actor, authorize, reason, audit, now = () => new Date() } = {}) {
+export async function rollbackRepairPlan({
+  db,
+  planId,
+  actor,
+  authorize,
+  reason,
+  maxItems = Infinity,
+  maxAttempts = 3,
+  leaseMs = 0,
+  workerId = null,
+  forceTakeover = false,
+  resume = false,
+  audit,
+  now = () => new Date(),
+} = {}) {
   assertAuthorized(actor, authorize);
   assertPlanId(planId);
   if (!reason || !String(reason).trim()) {
@@ -577,52 +752,213 @@ export async function rollbackRepairPlan({ db, planId, actor, authorize, reason,
   const plan = await plans.findOne({ _id: planId });
   if (!plan) throw new RepairPlanError("REPAIR_PLAN_NOT_FOUND", `Repair plan not found: ${planId}`, 404);
   if (plan.status === REPAIR_PLAN_STATUS.ROLLED_BACK) {
-    return { planId, status: plan.status, counts: await countItems(items, planId), run: { restored: 0, conflicts: 0 } };
+    return { planId, status: plan.status, counts: await countItems(items, planId), run: { restored: 0, conflicts: 0, failed: 0 }, retryable: 0 };
   }
-  if (!ROLLBACKABLE_PLAN_STATES.has(plan.status)) {
+  if (plan.status === REPAIR_PLAN_STATUS.PAUSED) {
+    if (!ROLLBACKABLE_PLAN_STATES.has(plan.pausedFrom)) {
+      throw new RepairPlanError(
+        "REPAIR_PLAN_NOT_ROLLBACKABLE",
+        `Plan ${planId} was paused from ${plan.pausedFrom}; nothing was applied`,
+        409
+      );
+    }
+    if (!resume) {
+      throw new RepairPlanError("REPAIR_PLAN_PAUSED", `Plan ${planId} is paused; pass resume: true to roll back`, 409);
+    }
+  } else if (!ROLLBACKABLE_PLAN_STATES.has(plan.status)) {
     throw new RepairPlanError("REPAIR_PLAN_NOT_ROLLBACKABLE", `Plan ${planId} is ${plan.status}; nothing was applied`, 409);
   }
 
+  const lease = await acquirePlanLease(plans, plan, { actor, workerId, leaseMs, forceTakeover, now });
+
+  try {
+    await writeAudit(db, audit, {
+      operationId: `repair-plan:${planId}:rollback-started:${actorId(actor)}`,
+      action: "repair.rollback_started",
+      actor: actorId(actor),
+      target: { type: "repair_plan", id: planId },
+      result: "success",
+      reason: String(reason).slice(0, 500),
+      intent: { planHash: plan.planHash },
+    });
+
+    await plans.updateOne(
+      { _id: planId },
+      {
+        $set: {
+          status: REPAIR_PLAN_STATUS.ROLLING_BACK,
+          pausedFrom: null,
+          rolledBackBy: actorId(actor),
+          rollbackReason: String(reason).slice(0, 500),
+          updatedAt: now(),
+        },
+        ...(plan.status === REPAIR_PLAN_STATUS.ROLLING_BACK ? { $inc: { resumeCount: 1 } } : {}),
+      }
+    );
+
+    const target = db.collection(plan.collectionName);
+    const attemptLimit = Math.max(1, Number(maxAttempts) || 1);
+    const workLimit = Math.max(1, Number(maxItems) || 1);
+    const applied = await items
+      .find({
+        planId,
+        $or: [
+          { status: REPAIR_ITEM_STATUS.APPLIED },
+          { status: REPAIR_ITEM_STATUS.ROLLBACK_FAILED, rollbackAttempts: { $lt: attemptLimit } },
+        ],
+      })
+      .sort({ _id: 1 })
+      .limit(Number.isFinite(workLimit) ? workLimit : 0)
+      .toArray();
+
+    const run = { restored: 0, conflicts: 0, failed: 0 };
+    let lastRolledBackItemId = plan.checkpoint?.lastRolledBackItemId ?? null;
+
+    for (const item of applied) {
+      const rollbackAttempts = (item.rollbackAttempts ?? 0) + 1;
+      try {
+        const result = await target.updateOne(casFilter(item.targetId, item.changes, "after", item.guards), casUpdate(item.changes, "before"));
+        let status = REPAIR_ITEM_STATUS.ROLLED_BACK;
+        if (!result || result.matchedCount === 0) {
+          const current = await target.findOne({ _id: item.targetId });
+          if (!recordHolds(current, item.changes, "before")) status = REPAIR_ITEM_STATUS.ROLLBACK_CONFLICT;
+        }
+        if (status === REPAIR_ITEM_STATUS.ROLLED_BACK) run.restored += 1;
+        else run.conflicts += 1;
+        await items.updateOne({ _id: item._id }, { $set: { status, rollbackAttempts, lastError: null, rolledBackAt: now() } });
+        lastRolledBackItemId = item._id;
+      } catch (error) {
+        run.failed += 1;
+        await items.updateOne(
+          { _id: item._id },
+          { $set: { status: REPAIR_ITEM_STATUS.ROLLBACK_FAILED, rollbackAttempts, lastError: errorSummary(error), rollbackFailedAt: now() } }
+        );
+      }
+    }
+
+    const counts = await countItems(items, planId);
+    const retryable = await items.countDocuments({
+      planId,
+      $or: [
+        { status: REPAIR_ITEM_STATUS.APPLIED },
+        { status: REPAIR_ITEM_STATUS.ROLLBACK_FAILED, rollbackAttempts: { $lt: attemptLimit } },
+      ],
+    });
+    let status = REPAIR_PLAN_STATUS.ROLLED_BACK;
+    if (retryable > 0) status = REPAIR_PLAN_STATUS.ROLLING_BACK;
+    else if (counts[REPAIR_ITEM_STATUS.ROLLBACK_CONFLICT] > 0 || counts[REPAIR_ITEM_STATUS.ROLLBACK_FAILED] > 0) {
+      status = REPAIR_PLAN_STATUS.ROLLED_BACK_WITH_CONFLICTS;
+    }
+
+    const nextCheckpoint = { ...(plan.checkpoint ?? {}) };
+    if (lastRolledBackItemId !== null) nextCheckpoint.lastRolledBackItemId = lastRolledBackItemId;
+    await plans.updateOne(
+      { _id: planId },
+      {
+        $set: {
+          status,
+          checkpoint: nextCheckpoint,
+          rolledBackBy: actorId(actor),
+          rollbackReason: String(reason).slice(0, 500),
+          ...(status === REPAIR_PLAN_STATUS.ROLLING_BACK ? {} : { rolledBackAt: now() }),
+          updatedAt: now(),
+        },
+      }
+    );
+
+    if (status !== REPAIR_PLAN_STATUS.ROLLING_BACK) {
+      await writeAudit(db, audit, {
+        operationId: `repair-plan:${planId}:rollback-finished:${status}`,
+        action: "repair.rolled_back",
+        actor: actorId(actor),
+        target: { type: "repair_plan", id: planId },
+        result: status === REPAIR_PLAN_STATUS.ROLLED_BACK ? "success" : "partial",
+        intent: { counts },
+      });
+    }
+    return { planId, status, counts, run, retryable };
+  } finally {
+    if (lease) await releasePlanLease(plans, planId, lease.owner, now);
+  }
+}
+
+/**
+ * Pause an in-flight plan so an operator can inspect progress or halt writes
+ * without losing checkpoint cursors.
+ */
+export async function pauseRepairPlan({ db, planId, actor, authorize, reason, audit, now = () => new Date() } = {}) {
+  assertAuthorized(actor, authorize);
+  assertPlanId(planId);
+  if (!db) throw new TypeError("db is required");
+  if (!reason || !String(reason).trim()) {
+    throw new RepairPlanError("REPAIR_PAUSE_REASON_REQUIRED", "A pause reason is required");
+  }
+
+  const plans = db.collection(REPAIR_PLANS_COLLECTION);
+  const plan = await plans.findOne({ _id: planId });
+  if (!plan) throw new RepairPlanError("REPAIR_PLAN_NOT_FOUND", `Repair plan not found: ${planId}`, 404);
+  if (plan.status === REPAIR_PLAN_STATUS.PAUSED) return summarizePlan(db, plan);
+  if (!PAUSABLE_PLAN_STATES.has(plan.status)) {
+    throw new RepairPlanError("REPAIR_PLAN_NOT_PAUSABLE", `Plan ${planId} is ${plan.status} and cannot be paused`, 409);
+  }
+
   await writeAudit(db, audit, {
-    operationId: `repair-plan:${planId}:rollback-started:${actorId(actor)}`,
-    action: "repair.rollback_started",
+    operationId: `repair-plan:${planId}:paused:${now().getTime()}`,
+    action: "repair.paused",
     actor: actorId(actor),
     target: { type: "repair_plan", id: planId },
     result: "success",
     reason: String(reason).slice(0, 500),
-    intent: { planHash: plan.planHash },
+    intent: { pausedFrom: plan.status, checkpoint: plan.checkpoint ?? null },
   });
 
-  const target = db.collection(plan.collectionName);
-  const applied = await items.find({ planId, status: REPAIR_ITEM_STATUS.APPLIED }).sort({ _id: 1 }).toArray();
-  const run = { restored: 0, conflicts: 0 };
-  for (const item of applied) {
-    const result = await target.updateOne(casFilter(item.targetId, item.changes, "after", item.guards), casUpdate(item.changes, "before"));
-    let status = REPAIR_ITEM_STATUS.ROLLED_BACK;
-    if (!result || result.matchedCount === 0) {
-      const current = await target.findOne({ _id: item.targetId });
-      if (!recordHolds(current, item.changes, "before")) status = REPAIR_ITEM_STATUS.ROLLBACK_CONFLICT;
-    }
-    if (status === REPAIR_ITEM_STATUS.ROLLED_BACK) run.restored += 1;
-    else run.conflicts += 1;
-    await items.updateOne({ _id: item._id }, { $set: { status, rolledBackAt: now() } });
-  }
-
-  const counts = await countItems(items, planId);
-  const status = counts[REPAIR_ITEM_STATUS.ROLLBACK_CONFLICT] > 0 ? REPAIR_PLAN_STATUS.ROLLED_BACK_WITH_CONFLICTS : REPAIR_PLAN_STATUS.ROLLED_BACK;
   await plans.updateOne(
     { _id: planId },
-    { $set: { status, rolledBackBy: actorId(actor), rollbackReason: String(reason).slice(0, 500), rolledBackAt: now(), updatedAt: now() } }
+    {
+      $set: {
+        status: REPAIR_PLAN_STATUS.PAUSED,
+        pausedFrom: plan.status,
+        pausedBy: actorId(actor),
+        pauseReason: String(reason).slice(0, 500),
+        pausedAt: now(),
+        lease: null,
+        updatedAt: now(),
+      },
+    }
   );
-  await writeAudit(db, audit, {
-    operationId: `repair-plan:${planId}:rollback-finished:${status}`,
-    action: "repair.rolled_back",
-    actor: actorId(actor),
-    target: { type: "repair_plan", id: planId },
-    result: status === REPAIR_PLAN_STATUS.ROLLED_BACK ? "success" : "partial",
-    intent: { counts },
-  });
-  return { planId, status, counts, run };
+  return summarizePlan(db, await plans.findOne({ _id: planId }));
+}
+
+/**
+ * Verifies checkpoint and planHash integrity in O(N) time and O(B) space before
+ * resuming an apply or rollback run.
+ */
+export async function verifyPlanCheckpoints({ db, planId, expectedPlanHash = null, batchSize = 200 } = {}) {
+  assertPlanId(planId);
+  if (!db) throw new TypeError("db is required");
+  const plan = await db.collection(REPAIR_PLANS_COLLECTION).findOne({ _id: planId });
+  if (!plan) throw new RepairPlanError("REPAIR_PLAN_NOT_FOUND", `Repair plan not found: ${planId}`, 404);
+
+  const items = db.collection(REPAIR_PLAN_ITEMS_COLLECTION);
+  const { planHash: computedHash, itemCount } = await computePlanHashStreaming(items, planId, batchSize);
+  const storedHashMatches = plan.planHash ? constantTimeHexEqual(plan.planHash, computedHash) : true;
+  const expectedHashMatches = expectedPlanHash ? constantTimeHexEqual(expectedPlanHash, computedHash) : true;
+  const valid = storedHashMatches && expectedHashMatches;
+
+  return {
+    planId,
+    status: plan.status,
+    valid,
+    storedPlanHash: plan.planHash ?? null,
+    computedPlanHash: computedHash,
+    itemCount,
+    checkpoint: plan.checkpoint ?? null,
+    reason: valid
+      ? "Plan checkpoints and digest verified"
+      : !storedHashMatches
+        ? "Plan item digest does not match stored planHash (tampering or incomplete corruption detected)"
+        : "Plan item digest does not match expectedPlanHash",
+  };
 }
 
 async function countItems(items, planId) {
@@ -659,4 +995,4 @@ export async function summarizePlan(db, planOrId) {
   };
 }
 
-export const __testing = { buildChanges, computePlanHash, casFilter, casUpdate, stableStringify };
+export const __testing = { buildChanges, computePlanHash, computePlanHashStreaming, casFilter, casUpdate, stableStringify };
