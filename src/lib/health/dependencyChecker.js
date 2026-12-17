@@ -238,6 +238,13 @@ export async function checkStorageDependency(options = {}) {
 
 /**
  * 3. Stellar Blockchain & Network Assumptions Check (Horizon & Soroban RPC)
+ *
+ * Aligns with official Stellar Soroban RPC `getHealth` specification:
+ * - Verifies `status === 'healthy'` AND checks `latestLedgerCloseTime` staleness
+ *   against `maxLedgerLagSeconds` (default 60s) when reported by the node.
+ * - Supports ordered multi-endpoint fallback (`fallbackRpcServers` /
+ *   `fallbackHorizonServers`) so primary node outages degrade cleanly rather
+ *   than causing an immediate total outage when a secondary node is healthy.
  */
 export async function checkStellarDependency(options = {}) {
   const env = options.env || process.env;
@@ -245,6 +252,10 @@ export async function checkStellarDependency(options = {}) {
   const horizonUrl = env.NEXT_PUBLIC_HORIZON_URL || (env.NEXT_PUBLIC_STELLAR_NETWORK === 'PUBLIC'
     ? 'https://horizon.stellar.org'
     : 'https://horizon-testnet.stellar.org');
+  const maxLedgerLagSeconds = Number.isFinite(Number(options.maxLedgerLagSeconds))
+    ? Number(options.maxLedgerLagSeconds)
+    : 60;
+  const nowSeconds = Math.floor((options.now ? options.now().getTime() : Date.now()) / 1000);
 
   if (!rpcUrl.startsWith('http://') && !rpcUrl.startsWith('https://')) {
     return {
@@ -268,30 +279,116 @@ export async function checkStellarDependency(options = {}) {
     };
   }
 
+  const evalRpcHealth = (health) => {
+    const status = health?.status || 'unknown';
+    const closeTime = health?.latestLedgerCloseTime != null ? Number(health.latestLedgerCloseTime) : null;
+    const ledgerLagSeconds =
+      closeTime !== null && Number.isFinite(closeTime) && closeTime > 0
+        ? Math.max(0, nowSeconds - closeTime)
+        : null;
+    const lagging = ledgerLagSeconds !== null && ledgerLagSeconds > maxLedgerLagSeconds;
+    return { status, ledgerLagSeconds, lagging, latestLedger: health?.latestLedger ?? null };
+  };
+
   const startTime = Date.now();
   try {
     let horizonOk = false;
-    let rpcHealthStatus = 'unknown';
+    let usedFallback = false;
+    let rpcResult = { status: 'unknown', ledgerLagSeconds: null, lagging: false, latestLedger: null };
 
     if (options.horizonServer && options.rpcServer) {
-      await options.horizonServer.root();
-      horizonOk = true;
-      const health = await options.rpcServer.getHealth();
-      rpcHealthStatus = health?.status || 'unknown';
-    } else {
-      const { Server, rpc } = await import('@stellar/stellar-sdk');
-      const horizonServer = new Server(horizonUrl);
-      await horizonServer.root();
-      horizonOk = true;
+      const horizonCandidates = [options.horizonServer, ...(options.fallbackHorizonServers || [])];
+      let lastHorizonErr = null;
+      for (let i = 0; i < horizonCandidates.length; i += 1) {
+        try {
+          await horizonCandidates[i].root();
+          horizonOk = true;
+          if (i > 0) usedFallback = true;
+          break;
+        } catch (err) {
+          lastHorizonErr = err;
+        }
+      }
+      if (!horizonOk) throw lastHorizonErr;
 
-      const rpcServer = new rpc.Server(rpcUrl);
-      const health = await rpcServer.getHealth();
-      rpcHealthStatus = health?.status || 'unknown';
+      const rpcCandidates = [options.rpcServer, ...(options.fallbackRpcServers || [])];
+      let lastRpcErr = null;
+      let rpcChecked = false;
+      for (let i = 0; i < rpcCandidates.length; i += 1) {
+        try {
+          const health = await rpcCandidates[i].getHealth();
+          rpcResult = evalRpcHealth(health);
+          rpcChecked = true;
+          if (rpcResult.status === 'healthy' && !rpcResult.lagging) {
+            if (i > 0) usedFallback = true;
+            break;
+          }
+          // Try next fallback RPC if primary is unhealthy or lagging
+          if (i + 1 < rpcCandidates.length) continue;
+        } catch (err) {
+          lastRpcErr = err;
+        }
+      }
+      if (!rpcChecked) throw lastRpcErr;
+    } else {
+      const { Horizon, rpc } = await import('@stellar/stellar-sdk');
+      const parseFallbacks = (raw) =>
+        String(raw || '')
+          .split(/[\s,]+/)
+          .map((u) => u.trim())
+          .filter((u) => u.startsWith('http://') || u.startsWith('https://'));
+
+      const horizonUrls = [...new Set([horizonUrl, ...parseFallbacks(env.STELLAR_HORIZON_FALLBACKS)])];
+      let lastHorizonErr = null;
+      for (let i = 0; i < horizonUrls.length; i += 1) {
+        try {
+          const server = new Horizon.Server(horizonUrls[i], { allowHttp: horizonUrls[i].startsWith('http://') });
+          await server.root();
+          horizonOk = true;
+          if (i > 0) usedFallback = true;
+          break;
+        } catch (err) {
+          lastHorizonErr = err;
+        }
+      }
+      if (!horizonOk) throw lastHorizonErr;
+
+      const rpcUrls = [...new Set([rpcUrl, ...parseFallbacks(env.STELLAR_RPC_FALLBACKS)])];
+      let lastRpcErr = null;
+      let rpcChecked = false;
+      for (let i = 0; i < rpcUrls.length; i += 1) {
+        try {
+          const server = new rpc.Server(rpcUrls[i], { allowHttp: rpcUrls[i].startsWith('http://') });
+          const health = await server.getHealth();
+          rpcResult = evalRpcHealth(health);
+          rpcChecked = true;
+          if (rpcResult.status === 'healthy' && !rpcResult.lagging) {
+            if (i > 0) usedFallback = true;
+            break;
+          }
+          if (i + 1 < rpcUrls.length) continue;
+        } catch (err) {
+          lastRpcErr = err;
+        }
+      }
+      if (!rpcChecked) throw lastRpcErr;
     }
 
     const latencyMs = Date.now() - startTime;
 
-    if (horizonOk && rpcHealthStatus === 'healthy') {
+    if (horizonOk && rpcResult.status === 'healthy' && !rpcResult.lagging) {
+      if (usedFallback) {
+        return {
+          name: REQUIRED_DEPENDENCIES.STELLAR,
+          status: DEPENDENCY_STATUS.DEGRADED,
+          critical: true,
+          message: 'Primary Stellar endpoint degraded; operating on healthy fallback endpoint.',
+          remediation: 'Inspect primary Horizon / Soroban RPC node health and restore primary routing once synced.',
+          latencyMs,
+          failoverActive: true,
+          latestLedger: rpcResult.latestLedger,
+        };
+      }
       return {
         name: REQUIRED_DEPENDENCIES.STELLAR,
         status: DEPENDENCY_STATUS.HEALTHY,
@@ -299,6 +396,20 @@ export async function checkStellarDependency(options = {}) {
         message: 'Stellar Horizon and Soroban RPC endpoints are healthy.',
         remediation: null,
         latencyMs,
+        ...(rpcResult.latestLedger != null ? { latestLedger: rpcResult.latestLedger } : {}),
+      };
+    }
+
+    if (rpcResult.lagging) {
+      return {
+        name: REQUIRED_DEPENDENCIES.STELLAR,
+        status: DEPENDENCY_STATUS.DEGRADED,
+        critical: true,
+        message: `Soroban RPC ledger sync is lagging by ${rpcResult.ledgerLagSeconds}s (threshold ${maxLedgerLagSeconds}s).`,
+        remediation: 'Switch NEXT_PUBLIC_STELLAR_RPC_URL to a synced fallback node or wait for ledger catch-up.',
+        latencyMs,
+        ledgerLagSeconds: rpcResult.ledgerLagSeconds,
+        latestLedger: rpcResult.latestLedger,
       };
     }
 
@@ -306,7 +417,7 @@ export async function checkStellarDependency(options = {}) {
       name: REQUIRED_DEPENDENCIES.STELLAR,
       status: DEPENDENCY_STATUS.DEGRADED,
       critical: true,
-      message: `Soroban RPC reported non-healthy status: ${sanitizeDiagnostics(rpcHealthStatus)}`,
+      message: `Soroban RPC reported non-healthy status: ${sanitizeDiagnostics(rpcResult.status)}`,
       remediation: 'Wait for Soroban RPC node sync or switch NEXT_PUBLIC_STELLAR_RPC_URL to an alternate node provider.',
       latencyMs,
     };

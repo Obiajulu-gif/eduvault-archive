@@ -39,154 +39,262 @@
  */
 
 import { NextResponse } from 'next/server';
-import { getDb }        from '../../../lib/mongodb.js';
+import { getDb } from '@/lib/mongodb';
+import { requireActiveUser } from '@/lib/api/auth';
+import { withApiHardening } from '@/lib/api/hardening';
+import { isFeatureFlagEnabled, resolveFeatureFlag } from '@/lib/featureFlags';
 import { buildLearnerExport } from '../../../lib/learner-export/buildLearnerExport.js';
 import { RedactionLevel, validateExport } from '../../../lib/learner-export/schema.js';
 import {
-  applyFieldLevelAuthorization,
+  exportWithPrivacyAuthorization,
   ExportRole,
   FieldAuthorizationError,
 } from '../../../lib/learner-export/fieldAuthorization.js';
 
+const PRIVILEGED_SESSION_ROLES = new Map([
+  ['admin', ExportRole.ADMIN],
+  ['support', ExportRole.SUPPORT],
+  ['support_agent', ExportRole.SUPPORT],
+  ['external_auditor', ExportRole.AUDITOR],
+  ['auditor', ExportRole.AUDITOR],
+]);
+
+function resolveSessionExportRole(sessionUser, isCrossSubject) {
+  const raw = String(sessionUser?.role || '').toLowerCase();
+  if (PRIVILEGED_SESSION_ROLES.has(raw)) {
+    return isCrossSubject ? PRIVILEGED_SESSION_ROLES.get(raw) : ExportRole.SUBJECT;
+  }
+  return ExportRole.SUBJECT;
+}
+
 export async function GET(request) {
-  // ── authentication & headers ──────────────────────────────────────────────
-  const walletAddress = request.headers.get('x-wallet-address') ?? null;
-  const rawRequesterRole = request.headers.get('x-requester-role') ?? ExportRole.SUBJECT;
-  const requesterId = request.headers.get('x-requester-id') ?? null;
-  const { searchParams } = new URL(request.url);
-  const purpose = request.headers.get('x-export-purpose') ?? searchParams.get('purpose') ?? 'library_export';
-
-  if (!walletAddress) {
-    return NextResponse.json(
-      {
-        error: {
-          code:          'EVT_AUTH_001',
-          message:       'Authentication required. Provide a valid session or x-wallet-address.',
-          retryable:     false,
-          supportAction: null,
-        },
-      },
-      { status: 401 },
-    );
-  }
-
-  // ── query params ─────────────────────────────────────────────────────────
-  const rawRedaction   = searchParams.get('redaction') ?? RedactionLevel.PARTIAL;
-  const redactionLevel = Object.values(RedactionLevel).includes(rawRedaction)
-    ? rawRedaction
-    : RedactionLevel.PARTIAL;
-
-  try {
-    const db = await getDb();
-
-    // ── fetch user ──────────────────────────────────────────────────────────
-    const user = await db.collection('users').findOne(
-      { walletAddressLower: walletAddress.toLowerCase() },
-      { projection: { password: 0, webhookSigningSecret: 0, webhookSigningSecretPrevious: 0 } },
-    );
-
-    // ── fetch purchases ─────────────────────────────────────────────────────
-    const purchases = await db.collection('purchases')
-      .find({ buyerAddress: { $regex: new RegExp(`^${escapeRegex(walletAddress)}$`, 'i') } })
-      .sort({ createdAt: -1 })
-      .toArray();
-
-    const materialIds = [...new Set(
-      purchases.map(p => p.materialId).filter(Boolean),
-    )];
-
-    // ── fetch supporting collections in parallel ───────────────────────────
-    const [entitlements, refunds, materials, progressRecords] = await Promise.all([
-      db.collection('entitlement_cache').find({
-        buyerAddress: { $regex: new RegExp(`^${escapeRegex(walletAddress)}$`, 'i') },
-      }).toArray(),
-
-      db.collection('refunds').find({
-        buyerAddress: { $regex: new RegExp(`^${escapeRegex(walletAddress)}$`, 'i') },
-      }).toArray(),
-
-      materialIds.length > 0
-        ? db.collection('materials').find({ materialId: { $in: materialIds } }).toArray()
-        : Promise.resolve([]),
-
-      db.collection('learner_progress').find({
-        walletAddress: { $regex: new RegExp(`^${escapeRegex(walletAddress)}$`, 'i') },
-      }).toArray(),
-    ]);
-
-    // ── assemble base export ───────────────────────────────────────────────
-    const baseExport = buildLearnerExport({
-      user: user || { walletAddress },
-      purchases,
-      entitlements,
-      refunds,
-      materials,
-      progressRecords,
-      redactionLevel,
-    });
-
-    // ── validate schema ────────────────────────────────────────────────────
-    const violations = validateExport(baseExport);
-    if (violations.length > 0) {
-      console.error('[learner-export] schema violations:', violations);
-      return NextResponse.json(
-        {
-          error: {
-            code:          'EVT_ENTITLEMENT_004',
-            message:       'Export assembly error. Please try again.',
-            retryable:     true,
-            supportAction: 'retry_later',
+  return withApiHardening(
+    request,
+    { route: 'learner-export-get', rateLimit: { limit: 30, windowMs: 60_000 } },
+    async () => {
+      // ── 1. Session authentication (NEVER trust client x-wallet-address / x-requester-role) ──
+      const auth = await requireActiveUser(request);
+      if (!auth || !auth.ok) {
+        const status = auth?.status === 403 ? 403 : 401;
+        return NextResponse.json(
+          {
+            error: {
+              code: status === 403 ? 'EVT_AUTH_002' : 'EVT_AUTH_001',
+              message:
+                status === 403
+                  ? 'Account suspended. Export access denied.'
+                  : 'Authentication required. Please sign in to export your library.',
+              retryable: false,
+              supportAction: null,
+            },
           },
-        },
-        { status: 500 },
-      );
-    }
+          { status },
+        );
+      }
 
-    // ── apply field-level authorization ────────────────────────────────────
-    const privacySafeExport = applyFieldLevelAuthorization(baseExport, {
-      requesterRole: rawRequesterRole,
-      requesterId,
-      subjectWallet: walletAddress,
-      purpose,
-    });
+      const sessionUser = auth.user;
+      const sessionWallet = sessionUser?.walletAddress || sessionUser?.walletAddressLower || null;
 
-    return NextResponse.json(privacySafeExport, {
-      status: 200,
-      headers: {
-        'Content-Disposition': `attachment; filename="eduvault-export-${Date.now()}.json"`,
-        'Cache-Control': 'no-store',
-        'x-export-role': rawRequesterRole,
-      },
-    });
-
-  } catch (err) {
-    if (err instanceof FieldAuthorizationError) {
-      return NextResponse.json(
-        {
-          error: {
-            code: err.code,
-            message: err.message,
-            retryable: false,
-            supportAction: null,
+      // ── 2. Feature flag guardrail (fail closed to safe default = false) ──
+      let db;
+      try {
+        db = await getDb();
+        const flag = typeof resolveFeatureFlag === 'function'
+          ? await resolveFeatureFlag('LEARNER_DATA_EXPORT', db)
+          : { enabled: isFeatureFlagEnabled('LEARNER_DATA_EXPORT') };
+        if (!flag.enabled) {
+          return NextResponse.json(
+            {
+              error: {
+                code: 'FEATURE_DISABLED',
+                message: 'Learner data export is currently disabled.',
+                retryable: false,
+                supportAction: null,
+              },
+            },
+            { status: 503 },
+          );
+        }
+      } catch (err) {
+        if (!isFeatureFlagEnabled('LEARNER_DATA_EXPORT')) {
+          return NextResponse.json(
+            {
+              error: {
+                code: 'FEATURE_DISABLED',
+                message: 'Learner data export is currently disabled.',
+                retryable: false,
+                supportAction: null,
+              },
+            },
+            { status: 503 },
+          );
+        }
+        console.error('[learner-export] DB connection error:', err);
+        return NextResponse.json(
+          {
+            error: {
+              code: 'EVT_ENTITLEMENT_004',
+              message: 'Library export temporarily unavailable.',
+              retryable: true,
+              supportAction: 'retry_later',
+            },
           },
-        },
-        { status: err.status || 403 },
-      );
-    }
+          { status: 503 },
+        );
+      }
 
-    console.error('[learner-export] unexpected error:', err);
-    return NextResponse.json(
-      {
-        error: {
-          code:          'EVT_ENTITLEMENT_004',
-          message:       'Library export temporarily unavailable.',
-          retryable:     true,
-          supportAction: 'retry_later',
-        },
-      },
-      { status: 500 },
-    );
-  }
+      // ── 3. Scope resolution & query params ───────────────────────────────
+      const { searchParams } = new URL(request.url);
+      const requestedSubject = searchParams.get('subjectWallet')?.trim() || null;
+      const isCrossSubject = Boolean(
+        requestedSubject && (!sessionWallet || requestedSubject.toLowerCase() !== sessionWallet.toLowerCase()),
+      );
+
+      const sessionRole = String(sessionUser?.role || '').toLowerCase();
+      if (isCrossSubject && !PRIVILEGED_SESSION_ROLES.has(sessionRole)) {
+        return NextResponse.json(
+          {
+            error: {
+              code: 'EVT_AUTH_FIELD_002',
+              message: 'Access Denied: You can only export your own learner library.',
+              retryable: false,
+              supportAction: null,
+            },
+          },
+          { status: 403 },
+        );
+      }
+
+      const targetWallet = isCrossSubject ? requestedSubject : sessionWallet;
+      if (!targetWallet) {
+        return NextResponse.json(
+          {
+            error: {
+              code: 'EVT_AUTH_001',
+              message: 'No wallet address associated with authenticated account.',
+              retryable: false,
+              supportAction: null,
+            },
+          },
+          { status: 401 },
+        );
+      }
+
+      const requesterRole = resolveSessionExportRole(sessionUser, isCrossSubject);
+      const requesterId = String(sessionUser?._id || sessionUser?.sub || sessionWallet || 'unknown');
+      // Cross-subject privileged exports require an explicit caller-supplied justification (no silent default).
+      const purpose = isCrossSubject
+        ? (searchParams.get('purpose') ?? '')
+        : (searchParams.get('purpose') ?? 'library_export');
+      const rawFields = searchParams.get('fields');
+      const requestedFields = rawFields ? rawFields.split(',').map((f) => f.trim()).filter(Boolean) : null;
+      const strictFields = searchParams.get('strictFields') === 'true';
+
+      const rawRedaction = searchParams.get('redaction') ?? RedactionLevel.PARTIAL;
+      let redactionLevel = Object.values(RedactionLevel).includes(rawRedaction)
+        ? rawRedaction
+        : RedactionLevel.PARTIAL;
+      // Privileged cross-subject exports are never allowed to emit raw FULL PII directly from builder
+      if (isCrossSubject && redactionLevel === RedactionLevel.FULL && requesterRole !== ExportRole.ADMIN) {
+        redactionLevel = RedactionLevel.PARTIAL;
+      }
+
+      try {
+        const walletRegex = new RegExp(`^${escapeRegex(targetWallet)}$`, 'i');
+
+        const privacySafeExport = await exportWithPrivacyAuthorization(
+          async () => {
+            const subjectUser = isCrossSubject
+              ? await db.collection('users').findOne(
+                  { walletAddressLower: targetWallet.toLowerCase() },
+                  { projection: { password: 0, webhookSigningSecret: 0, webhookSigningSecretPrevious: 0 } },
+                )
+              : sessionUser;
+
+            const purchases = await db.collection('purchases')
+              .find({ buyerAddress: { $regex: walletRegex } })
+              .sort({ createdAt: -1 })
+              .toArray();
+
+            const materialIds = [...new Set(purchases.map((p) => p.materialId).filter(Boolean))];
+
+            const [entitlements, refunds, materials, progressRecords] = await Promise.all([
+              db.collection('entitlement_cache').find({ buyerAddress: { $regex: walletRegex } }).toArray(),
+              db.collection('refunds').find({ buyerAddress: { $regex: walletRegex } }).toArray(),
+              materialIds.length > 0
+                ? db.collection('materials').find({ materialId: { $in: materialIds } }).toArray()
+                : Promise.resolve([]),
+              db.collection('learner_progress').find({ walletAddress: { $regex: walletRegex } }).toArray(),
+            ]);
+
+            const baseExport = buildLearnerExport({
+              user: subjectUser || { walletAddress: targetWallet },
+              purchases,
+              entitlements,
+              refunds,
+              materials,
+              progressRecords,
+              redactionLevel,
+            });
+
+            const violations = validateExport(baseExport);
+            if (violations.length > 0) {
+              const schemaErr = new Error(`Export assembly schema violations: ${violations.join('; ')}`);
+              schemaErr.code = 'EVT_EXPORT_SCHEMA';
+              throw schemaErr;
+            }
+            return baseExport;
+          },
+          {
+            requesterRole,
+            requesterId,
+            subjectWallet: isCrossSubject ? targetWallet : sessionWallet,
+            purpose,
+            requestedFields,
+            strictFields,
+            requireAuditContext: isCrossSubject,
+          },
+          { retries: 2, delayMs: 25 },
+        );
+
+        return NextResponse.json(privacySafeExport, {
+          status: 200,
+          headers: {
+            'Content-Disposition': `attachment; filename="eduvault-export-${Date.now()}.json"`,
+            'Cache-Control': 'no-store',
+            'x-export-role': requesterRole,
+          },
+        });
+      } catch (err) {
+        if (err instanceof FieldAuthorizationError) {
+          return NextResponse.json(
+            {
+              error: {
+                code: err.code,
+                message: err.message,
+                retryable: false,
+                supportAction: null,
+              },
+            },
+            { status: err.status || 403 },
+          );
+        }
+
+        console.error('[learner-export] unexpected error:', err);
+        return NextResponse.json(
+          {
+            error: {
+              code: 'EVT_ENTITLEMENT_004',
+              message: 'Library export temporarily unavailable.',
+              retryable: true,
+              supportAction: 'retry_later',
+            },
+          },
+          { status: 500 },
+        );
+      }
+    },
+  );
 }
 
 function escapeRegex(str) {

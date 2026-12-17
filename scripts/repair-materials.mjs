@@ -31,13 +31,13 @@
  *   DRY_RUN      — set to "true" to force dry-run
  */
 
-import { MongoClient } from "mongodb";
-
 import {
   applyRepairPlan,
+  pauseRepairPlan,
   planRepair,
   rollbackRepairPlan,
   summarizePlan,
+  verifyPlanCheckpoints,
 } from "../src/lib/maintenance/repairPlan.js";
 import { MATERIAL_REPAIR_RULE_VERSION, detectMaterialRepair } from "../src/lib/maintenance/materialRepairRules.js";
 
@@ -200,10 +200,21 @@ function argValue(argv, flag) {
  * attributed in `repair_plans` and the audit ledger.
  */
 export async function runPlanCommand({ db, argv, operator }) {
-  const planId = argValue(argv, "--plan") ?? argValue(argv, "--plan-status") ?? argValue(argv, "--apply-plan") ?? argValue(argv, "--rollback-plan");
+  const planId =
+    argValue(argv, "--plan") ??
+    argValue(argv, "--plan-status") ??
+    argValue(argv, "--verify-plan") ??
+    argValue(argv, "--pause-plan") ??
+    argValue(argv, "--apply-plan") ??
+    argValue(argv, "--rollback-plan");
   if (!planId) return null;
   if (!operator) throw new Error("Plan commands require --operator <id> or REPAIR_OPERATOR");
   const common = { db, planId, actor: operator, authorize: (actor) => typeof actor === "string" && actor.trim().length > 0 };
+  const maxItemsRaw = Number(argValue(argv, "--max-items"));
+  const maxItems = Number.isFinite(maxItemsRaw) && maxItemsRaw > 0 ? maxItemsRaw : Infinity;
+  const maxBatchesRaw = Number(argValue(argv, "--max-batches"));
+  const maxBatches = Number.isFinite(maxBatchesRaw) && maxBatchesRaw > 0 ? maxBatchesRaw : Infinity;
+  const resume = argv.includes("--resume");
 
   if (argv.includes("--plan")) {
     return planRepair({
@@ -212,19 +223,28 @@ export async function runPlanCommand({ db, argv, operator }) {
       detect: detectMaterialRepair,
       ruleVersion: MATERIAL_REPAIR_RULE_VERSION,
       batchSize: Number(argValue(argv, "--batch-size")) || 100,
+      maxBatches,
+      resume,
     });
   }
   if (argv.includes("--plan-status")) return summarizePlan(db, planId);
-  if (argv.includes("--apply-plan")) {
-    return applyRepairPlan({ ...common, expectedPlanHash: argValue(argv, "--plan-hash") });
+  if (argv.includes("--verify-plan")) {
+    return verifyPlanCheckpoints({ db, planId, expectedPlanHash: argValue(argv, "--plan-hash") });
   }
-  return rollbackRepairPlan({ ...common, reason: argValue(argv, "--reason") });
+  if (argv.includes("--pause-plan")) {
+    return pauseRepairPlan({ ...common, reason: argValue(argv, "--reason") });
+  }
+  if (argv.includes("--apply-plan")) {
+    return applyRepairPlan({ ...common, expectedPlanHash: argValue(argv, "--plan-hash"), maxItems, resume });
+  }
+  return rollbackRepairPlan({ ...common, reason: argValue(argv, "--reason"), maxItems, resume });
 }
 
 const isDirectCli = process.argv[1] && /repair-materials\.mjs$/.test(process.argv[1]);
 
 if (isDirectCli) {
   (async () => {
+    const { MongoClient } = await import("mongodb");
     const mongoUri = process.env.MONGODB_URI;
     const dbName = process.env.MONGODB_DB || "eduvault";
     const dryRun = process.env.DRY_RUN === "true" || !process.argv.includes("--apply");

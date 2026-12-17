@@ -16,6 +16,7 @@
  */
 
 import crypto from 'node:crypto';
+import { appendAuditRecord } from '../backend/auditLedger.js';
 
 export const ExportRole = Object.freeze({
   SUBJECT: 'learner',
@@ -31,6 +32,10 @@ export const FieldAction = Object.freeze({
   REDACT: 'redact',
   HASH: 'hash',
 });
+
+const VALID_EXPORT_ROLES = new Set(Object.values(ExportRole));
+const PRIVILEGED_CROSS_SUBJECT_ROLES = new Set([ExportRole.SUPPORT, ExportRole.AUDITOR, ExportRole.ADMIN]);
+const SECRET_KEY_PATTERN = /(password|passwd|secret|token|credential|private.?key|seed|authorization|cookie|webhookSigningSecret)/i;
 
 /**
  * Standard field policy definitions per export role.
@@ -129,38 +134,108 @@ export class FieldAuthorizationError extends Error {
   }
 }
 
+function canonicalSerialize(value) {
+  if (value === undefined) return 'null';
+  if (value instanceof Date) return JSON.stringify(value.toISOString());
+  if (Array.isArray(value)) return `[${value.map(canonicalSerialize).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalSerialize(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value);
+}
+
+function computeExportChecksum(doc) {
+  const canonicalContent = canonicalSerialize({
+    exportId: doc.exportId ?? null,
+    generatedAt: doc.generatedAt ?? null,
+    identity: doc.identity ?? null,
+    purchases: Array.isArray(doc.purchases) ? doc.purchases : [],
+  });
+  return crypto.createHash('sha256').update(canonicalContent).digest('hex');
+}
+
+function constantTimeDigestEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
+}
+
+/**
+ * Defense-in-depth recursive stripping of credential/secret keys regardless of
+ * requester role. Tracks redacted field paths in a bounded Set (O(F) space).
+ */
+function stripUnexpectedSecrets(node, pathPrefix, redactedSet) {
+  if (!node || typeof node !== 'object') return;
+  if (Array.isArray(node)) {
+    const arrayPath = pathPrefix ? `${pathPrefix}[]` : '[]';
+    for (let i = 0; i < node.length; i += 1) {
+      stripUnexpectedSecrets(node[i], arrayPath, redactedSet);
+    }
+    return;
+  }
+  for (const key of Object.keys(node)) {
+    const fieldPath = pathPrefix ? `${pathPrefix}.${key}` : key;
+    if (SECRET_KEY_PATTERN.test(key)) {
+      delete node[key];
+      redactedSet.add(fieldPath);
+    } else if (node[key] && typeof node[key] === 'object' && !(node[key] instanceof Date)) {
+      stripUnexpectedSecrets(node[key], fieldPath, redactedSet);
+    }
+  }
+}
+
 /**
  * Asserts that the requester is authorized to request the export and that
  * cross-subject data isolation boundaries are not violated.
  *
  * @param {object} params
  * @param {string} params.requesterRole
+ * @param {string} [params.requesterId]
  * @param {string} [params.subjectWallet]
+ * @param {string} [params.purpose]
+ * @param {boolean} [params.requireAuditContext=false]
  * @param {object} params.exportDoc
  * @throws {FieldAuthorizationError}
  */
-export function assertExportAuthorization({ requesterRole, subjectWallet, exportDoc } = {}) {
-  const validRoles = Object.values(ExportRole);
-  if (!validRoles.includes(requesterRole)) {
+export function assertExportAuthorization({
+  requesterRole,
+  requesterId = null,
+  subjectWallet,
+  purpose = null,
+  requireAuditContext = false,
+  exportDoc,
+} = {}) {
+  if (!VALID_EXPORT_ROLES.has(requesterRole)) {
     throw new FieldAuthorizationError(
-      `Unauthorized export role: "${requesterRole}". Valid roles: ${validRoles.join(', ')}`,
+      `Unauthorized export role: "${requesterRole}". Valid roles: ${[...VALID_EXPORT_ROLES].join(', ')}`,
       'EVT_AUTH_FIELD_001',
       403,
     );
   }
 
   const exportSubjectWallet = exportDoc?.identity?.walletAddress || '';
-  if (
-    requesterRole === ExportRole.SUBJECT &&
-    subjectWallet &&
-    exportSubjectWallet &&
-    subjectWallet.toLowerCase() !== exportSubjectWallet.toLowerCase()
-  ) {
+  const isCrossSubject =
+    Boolean(subjectWallet && exportSubjectWallet) &&
+    subjectWallet.toLowerCase() !== exportSubjectWallet.toLowerCase();
+
+  if (requesterRole === ExportRole.SUBJECT && isCrossSubject) {
     throw new FieldAuthorizationError(
       'Access Denied: Subject cannot request another learner’s export.',
       'EVT_AUTH_FIELD_002',
       403,
     );
+  }
+
+  if (requireAuditContext && PRIVILEGED_CROSS_SUBJECT_ROLES.has(requesterRole)) {
+    if (!requesterId || !String(requesterId).trim() || !purpose || !String(purpose).trim()) {
+      throw new FieldAuthorizationError(
+        'Privileged exports require a non-empty requesterId and business purpose for audit attribution.',
+        'EVT_AUTH_FIELD_004',
+        403,
+      );
+    }
   }
 
   return true;
@@ -169,12 +244,18 @@ export function assertExportAuthorization({ requesterRole, subjectWallet, export
 /**
  * Applies field-level authorization policies to a raw or built LearnerExport document.
  *
+ * Time complexity:  O(P + B) single pass over P purchases and B bookmarks.
+ * Space complexity: O(P + B) for cloned export output, O(F) bounded metadata Sets.
+ *
  * @param {object} exportDoc - Complete LearnerExport document
  * @param {object} context
  * @param {string} [context.requesterRole] - One of ExportRole (default: ExportRole.SUBJECT)
  * @param {string} [context.requesterId]   - Identity of the actor requesting the export
  * @param {string} [context.subjectWallet] - Wallet of the learner subject
  * @param {string} [context.purpose]       - Business or compliance justification
+ * @param {string[]} [context.requestedFields] - Optional explicit field paths requested by caller
+ * @param {boolean} [context.strictFields=false] - If true, reject unauthorized requestedFields with 403
+ * @param {boolean} [context.requireAuditContext=false] - Require requesterId & purpose for privileged roles
  * @returns {object} Privacy-safe transformed export document
  */
 export function applyFieldLevelAuthorization(exportDoc, context = {}) {
@@ -187,155 +268,211 @@ export function applyFieldLevelAuthorization(exportDoc, context = {}) {
     requesterId = null,
     subjectWallet = null,
     purpose = 'general_export',
+    requestedFields = null,
+    strictFields = false,
+    requireAuditContext = false,
   } = context;
 
-  // Verify role and cross-subject boundary
-  assertExportAuthorization({ requesterRole, subjectWallet, exportDoc });
+  // Verify role, cross-subject boundary, and optional audit attribution before touching data
+  assertExportAuthorization({ requesterRole, requesterId, subjectWallet, purpose, requireAuditContext, exportDoc });
 
   const policy = ROLE_FIELD_POLICIES[requesterRole];
-  const fieldsRedacted = [];
-  const fieldsMasked = [];
+  const deniedFields = [];
 
-  // Deep clone to prevent mutating original in-memory structures
-  const filtered = JSON.parse(JSON.stringify(exportDoc));
+  if (Array.isArray(requestedFields) && requestedFields.length > 0) {
+    for (const field of requestedFields) {
+      const normalized = String(field || '').trim();
+      if (!normalized) continue;
+      const action = policy[normalized];
+      // Unknown fields outside the policy registry or explicitly redacted fields are denied in strict mode
+      if (action === FieldAction.REDACT || (action === undefined && SECRET_KEY_PATTERN.test(normalized))) {
+        deniedFields.push(normalized);
+      }
+    }
+    if (strictFields && deniedFields.length > 0) {
+      throw new FieldAuthorizationError(
+        `Access Denied: role "${requesterRole}" is not authorized to export field(s): ${deniedFields.join(', ')}`,
+        'EVT_AUTH_FIELD_003',
+        403,
+      );
+    }
+  }
+
+  const fieldsRedacted = new Set();
+  const fieldsMasked = new Set();
+
+  // Deep clone with structuredClone (faster and preserves Date/primitives safely)
+  const filtered = structuredClone(exportDoc);
+
+  // Defense-in-depth: remove any credential/secret keys anywhere in the payload
+  stripUnexpectedSecrets(filtered, '', fieldsRedacted);
 
   // 1. Identity field transformations
   if (filtered.identity) {
-    // Email
     if (policy['identity.email'] === FieldAction.REDACT) {
-      if (filtered.identity.email !== null) {
+      if (filtered.identity.email !== null && filtered.identity.email !== undefined) {
         filtered.identity.email = null;
-        fieldsRedacted.push('identity.email');
+        fieldsRedacted.add('identity.email');
       }
     } else if (policy['identity.email'] === FieldAction.MASK) {
       if (filtered.identity.email) {
         filtered.identity.email = maskEmail(filtered.identity.email);
-        fieldsMasked.push('identity.email');
+        fieldsMasked.add('identity.email');
       }
     }
 
-    // FullName
     if (policy['identity.fullName'] === FieldAction.REDACT) {
-      if (filtered.identity.fullName !== null) {
+      if (filtered.identity.fullName !== null && filtered.identity.fullName !== undefined) {
         filtered.identity.fullName = null;
-        fieldsRedacted.push('identity.fullName');
+        fieldsRedacted.add('identity.fullName');
       }
     } else if (policy['identity.fullName'] === FieldAction.MASK) {
       if (filtered.identity.fullName) {
         filtered.identity.fullName = `${filtered.identity.fullName.slice(0, 1)}***`;
-        fieldsMasked.push('identity.fullName');
+        fieldsMasked.add('identity.fullName');
       }
     }
 
-    // WalletAddress
     if (policy['identity.walletAddress'] === FieldAction.HASH) {
       filtered.identity.walletAddress = `pseudo_${pseudonymize(filtered.identity.walletAddress)}`;
-      fieldsMasked.push('identity.walletAddress');
+      fieldsMasked.add('identity.walletAddress');
     } else if (policy['identity.walletAddress'] === FieldAction.MASK) {
       filtered.identity.walletAddress = maskWalletAddress(filtered.identity.walletAddress);
-      fieldsMasked.push('identity.walletAddress');
+      fieldsMasked.add('identity.walletAddress');
     }
   }
 
-  // 2. Purchases array transformations
+  // 2. Purchases array transformations — O(P + B) time, O(F) metadata space
   if (Array.isArray(filtered.purchases)) {
-    filtered.purchases = filtered.purchases.map((purchase) => {
-      // SellerNet
+    for (let i = 0; i < filtered.purchases.length; i += 1) {
+      const purchase = filtered.purchases[i];
+      if (!purchase || typeof purchase !== 'object') continue;
+
       if (policy['purchases.sellerNet'] === FieldAction.REDACT) {
         if ('sellerNet' in purchase && purchase.sellerNet !== null) {
           purchase.sellerNet = null;
-          fieldsRedacted.push('purchases[].sellerNet');
+          fieldsRedacted.add('purchases[].sellerNet');
         }
       }
 
-      // PlatformFee
       if (policy['purchases.platformFee'] === FieldAction.REDACT) {
         if ('platformFee' in purchase && purchase.platformFee !== null) {
           purchase.platformFee = null;
-          fieldsRedacted.push('purchases[].platformFee');
+          fieldsRedacted.add('purchases[].platformFee');
         }
       }
 
-      // Progress
       if (policy['purchases.progress'] === FieldAction.REDACT) {
-        if (purchase.progress !== null) {
+        if (purchase.progress !== null && purchase.progress !== undefined) {
           purchase.progress = null;
-          fieldsRedacted.push('purchases[].progress');
+          fieldsRedacted.add('purchases[].progress');
         }
       } else if (purchase.progress && policy['purchases.progress.bookmarks.note'] === FieldAction.REDACT) {
         if (Array.isArray(purchase.progress.bookmarks)) {
-          purchase.progress.bookmarks = purchase.progress.bookmarks.map((b) => {
-            const copy = { ...b };
-            if ('note' in copy) {
-              delete copy.note;
-              fieldsRedacted.push('purchases[].progress.bookmarks[].note');
+          for (let j = 0; j < purchase.progress.bookmarks.length; j += 1) {
+            const bm = purchase.progress.bookmarks[j];
+            if (bm && typeof bm === 'object' && 'note' in bm) {
+              delete bm.note;
+              fieldsRedacted.add('purchases[].progress.bookmarks[].note');
             }
-            return copy;
-          });
+          }
         }
       }
 
-      // Refund Reason
       if (purchase.refund) {
         if (policy['purchases.refund.reason'] === FieldAction.MASK && purchase.refund.reason) {
           purchase.refund.reason = 'refund_processed_compliance_redacted';
-          fieldsMasked.push('purchases[].refund.reason');
+          fieldsMasked.add('purchases[].refund.reason');
+        } else if (policy['purchases.refund.reason'] === FieldAction.REDACT && purchase.refund.reason !== null) {
+          purchase.refund.reason = null;
+          fieldsRedacted.add('purchases[].refund.reason');
         }
       }
-
-      return purchase;
-    });
+    }
   }
 
-  // 3. Attach Privacy & Authorization Metadata for auditability
-  const canonicalContent = JSON.stringify({
-    exportId: filtered.exportId,
-    generatedAt: filtered.generatedAt,
-    identity: filtered.identity,
-    purchasesLength: filtered.purchases?.length || 0,
-  });
+  // 3. Attach full-payload tamper-evident privacy metadata
+  const contentChecksum = computeExportChecksum(filtered);
 
   filtered.privacyMeta = {
     requesterRole,
     requesterId,
     purpose,
-    fieldsRedacted: [...new Set(fieldsRedacted)],
-    fieldsMasked: [...new Set(fieldsMasked)],
+    fieldsRedacted: [...fieldsRedacted].sort(),
+    fieldsMasked: [...fieldsMasked].sort(),
+    ...(deniedFields.length > 0 ? { deniedFields: [...new Set(deniedFields)].sort() } : {}),
     authorizedAt: new Date().toISOString(),
-    contentChecksum: crypto.createHash('sha256').update(canonicalContent).digest('hex'),
+    contentChecksum,
   };
 
   return filtered;
 }
 
 /**
- * Resilient export wrapper with configurable retries, exponential backoff,
- * and automatic field-level authorization filtering (#1151).
+ * Resilient export wrapper with configurable retries, capped exponential backoff,
+ * fail-closed audit logging, and automatic field-level authorization filtering (#1151, #1266).
  *
  * @param {Function} exportFetcher - Async function fetching or building raw export document
  * @param {object} [context={}] - Authorization context
- * @param {object} [options={}] - Retry and timeout configuration
+ * @param {object} [options={}] - Retry, timeout, and audit configuration
  * @param {number} [options.retries=2] - Number of retry attempts
  * @param {number} [options.delayMs=30] - Initial backoff delay
+ * @param {number} [options.maxDelayMs=5000] - Maximum backoff delay cap
  * @param {Function} [options.sleep] - Sleeper function
+ * @param {object} [options.db] - Optional MongoDB handle for fail-closed audit logging
+ * @param {Function|boolean} [options.audit] - Optional custom audit callback (or false to skip)
  * @returns {Promise<object>} Filtered and authorized export document
  */
 export async function exportWithPrivacyAuthorization(exportFetcher, context = {}, options = {}) {
-  const { retries = 2, delayMs = 30, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = options;
+  const {
+    retries = 2,
+    delayMs = 30,
+    maxDelayMs = 5000,
+    sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    db = null,
+    audit = false,
+  } = options;
 
   let lastError;
   for (let attempt = 0; attempt <= retries; attempt++) {
     try {
       const rawDoc = await exportFetcher(attempt);
-      return applyFieldLevelAuthorization(rawDoc, context);
+      const authorized = applyFieldLevelAuthorization(rawDoc, context);
+
+      if (audit !== false && (typeof audit === 'function' || db)) {
+        const entry = {
+          operationId: `privacy-export:${authorized.exportId || 'unknown'}:${authorized.privacyMeta.contentChecksum.slice(0, 12)}`,
+          action: 'export.field_authorized',
+          actor: String(context.requesterId || context.subjectWallet || context.requesterRole || 'unknown'),
+          target: { type: 'learner_export', id: authorized.exportId || 'unknown' },
+          result: 'success',
+          reason: String(context.purpose || 'general_export').slice(0, 500),
+          intent: {
+            requesterRole: authorized.privacyMeta.requesterRole,
+            fieldsRedacted: authorized.privacyMeta.fieldsRedacted,
+            fieldsMasked: authorized.privacyMeta.fieldsMasked,
+            contentChecksum: authorized.privacyMeta.contentChecksum,
+          },
+        };
+        if (typeof audit === 'function') await audit(entry);
+        else await appendAuditRecord({ db, ...entry });
+      }
+
+      return authorized;
     } catch (err) {
       lastError = err;
-      // Never retry terminal authorization or validation rejections
-      if (err instanceof FieldAuthorizationError || err.code === 'EVT_EXPORT_INVALID' || err.status === 403 || err.status === 400) {
+      // Never retry terminal authorization, validation, or audit rejections
+      if (
+        err instanceof FieldAuthorizationError ||
+        err.code === 'EVT_EXPORT_INVALID' ||
+        err.status === 403 ||
+        err.status === 401 ||
+        err.status === 400
+      ) {
         throw err;
       }
       if (attempt < retries) {
-        await sleep(delayMs * Math.pow(2, attempt));
+        await sleep(Math.min(maxDelayMs, delayMs * Math.pow(2, attempt)));
       }
     }
   }
@@ -343,8 +480,9 @@ export async function exportWithPrivacyAuthorization(exportFetcher, context = {}
 }
 
 /**
- * Verifies post-export integrity against the cryptographic checksum in privacyMeta (#1151).
- * Confirms that no field was modified or unmasked post-authorization.
+ * Verifies post-export integrity against the full-payload cryptographic checksum
+ * in privacyMeta (#1151, #1266) using constant-time digest comparison.
+ * Detects tampering of ANY identity OR purchase/refund/bookmark field.
  *
  * @param {object} exportedDoc - Authorized export document
  * @returns {{valid: boolean, expectedChecksum?: string, actualChecksum?: string, reason: string}}
@@ -354,15 +492,8 @@ export function verifyExportIntegrity(exportedDoc) {
     return { valid: false, reason: 'Missing privacy metadata or contentChecksum' };
   }
 
-  const canonicalContent = JSON.stringify({
-    exportId: exportedDoc.exportId,
-    generatedAt: exportedDoc.generatedAt,
-    identity: exportedDoc.identity,
-    purchasesLength: exportedDoc.purchases?.length || 0,
-  });
-
-  const computed = crypto.createHash('sha256').update(canonicalContent).digest('hex');
-  const matches = computed === exportedDoc.privacyMeta.contentChecksum;
+  const computed = computeExportChecksum(exportedDoc);
+  const matches = constantTimeDigestEqual(computed, exportedDoc.privacyMeta.contentChecksum);
 
   return {
     valid: matches,
