@@ -1,0 +1,15 @@
+{
+  "_id": "compat-user-dual-0001",
+  "schemaVersion": 2,
+  "walletAddress": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+  "walletAddressLower": "gaazi4tcr3ty5ojhctjc2a4qsy6cjwjh5iajtgkin2er7lbnvkoccwn7",
+  "stellarWalletAddress": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+  "evmWalletAddress": "0xabcdef1234567890abcdef1234567890abcdef12",
+  "wallets": {
+    "stellar": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+    "evm": "0xabcdef1234567890abcdef1234567890abcdef12"
+  },
+  "role": "creator",
+  "name": "Fixture Dual-Wallet Creator",
+  "createdAt": "2026-01-01T00:00:00.000Z"
+}

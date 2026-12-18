@@ -17,6 +17,7 @@ The read and write transforms themselves are described in
 | Collection | Versions | Steps | Fixtures |
 | --- | --- | --- | --- |
 | `materials` | 1, 2 | v1 -> v2 (reversible) | `fixtures/materials/v1.json`, `fixtures/materials/v2.json` |
+| `users` (creator profiles, #1234) | 1, 2 | v1 -> v2 (reversible) | `fixtures/users/v1.json`, `fixtures/users/v2.json` |
 
 The matrix `min` and `latest` must match the live registry in `schemaCompat.js`.
 The test suite fails if they drift.
@@ -56,3 +57,67 @@ The test suite fails if they drift.
   reason.
 - Authorization does not apply to this layer. Access control stays with the
   API routes that call these transforms.
+
+## Creator profile fixtures (#1234)
+
+The dual-wallet profile migration (#747) used to exist only as a batch job
+(`runProfileMigration`). Nothing showed that a legacy profile could be read in
+the new shape, that rollback restored it, or that a profile written by a newer
+deploy would be refused. The transform now lives in
+[`src/lib/migrations/profileSchemaVersions.js`](../src/lib/migrations/profileSchemaVersions.js)
+and is shared by:
+
+- the batch migration and its rollback (`runProfileMigration`, which `$set`s
+  `buildProfileV2Fields(doc)` and `$unset`s `PROFILE_V2_FIELDS`);
+- the session read path (`normalizeProfileForSession` uses the same
+  `deriveProfileWallets`);
+- the record schema registry (`registerRecordSchema("users", …)` in
+  `schemaCompat.js`), and through it the registry-driven harness and
+  `npm run schema:compat`.
+
+Stored-shape fixtures are in
+[`src/lib/migrations/__fixtures__/schema-compat/users/`](../src/lib/migrations/__fixtures__/schema-compat/users/README.md):
+an unversioned EVM profile, an explicit v1 Stellar profile, a migrated v2
+profile, a native dual-wallet v2 profile, a v3 profile from a "future" deploy,
+and a golden file for the v1 → v2 output.
+
+`tests/backend/profile-schema-compat-fixtures.test.mjs` checks:
+
+- **normal**: the harness passes for `users` with no warnings, the legacy
+  fixture upgrades to the golden output, the registry upgrade equals what
+  `runProfileMigration` writes, and the session read path sees the same
+  wallets;
+- **rollback/retry**: the registry downgrade equals the batch rollback,
+  v1 → v2 → v1 restores every legacy fixture, and re-running the migration is a
+  no-op;
+- **failure**: v3 is rejected on read and write, a profile with no resolvable
+  wallet fails v2 validation, and the harness reports the round-trip loss for
+  a v1 record that already carries v2-named fields;
+- **authorization**: retiring v1 (`checkSchemaFloorRaise`) needs
+  `schema:retire` and reports the remaining v1 profiles.
+
+### Edge cases
+
+- **Dual-wallet rollback.** A profile that linked a second wallet while on v2
+  (`native-dual.v2.json`) loses `evmWalletAddress`/`wallets` on rollback. Only
+  the primary `walletAddress` survives. Logins keep working through the
+  primary wallet, but the second link has to be redone after rolling forward
+  again. Export such profiles before rolling back if the links matter.
+- **v1 records with v2-named fields.** The v1 → v2 step merges existing
+  `wallets.*` values, and the rollback unsets the whole field. A v1 document
+  that already had `wallets` would lose it on rollback. The harness flags this
+  as a `round-trip` error for any such fixture. `runProfileMigration` never
+  produces this shape, because it sets `wallets` and `schemaVersion: 2`
+  together and its rollback unsets them together.
+- **No wallet at all.** v2 `validate()` requires at least one resolvable
+  wallet. `writeRecord("users", …)` refuses such a record instead of storing a
+  profile nobody can log in with.
+
+### Migration plan
+
+Registering `users` adds read and write transforms. Nothing calls `readRecord`
+or `writeRecord` for users at runtime yet, so existing contracts are
+unchanged. Retiring v1 later follows the documented floor-raise flow: run
+`npm run schema:compat -- --collection users --retire-below 2 --operator <id>`
+against the database, backfill with `scripts/migrations/migrate-creator-profiles.mjs`
+until it reports `safe: true`, and only then raise `PROFILE_SCHEMA_MIN`.
