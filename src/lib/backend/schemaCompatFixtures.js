@@ -21,10 +21,27 @@ function load(relativePath) {
 /** Expected output of reading `legacy/materials/clean.v1.json` at the latest version. */
 export const MATERIAL_CLEAN_V2_GOLDEN = Object.freeze(load("materials/clean.v2.golden.json"));
 
+/** Expected output of reading `users/legacy-evm.v1.json` at the latest version (#1234). */
+export const USER_LEGACY_EVM_V2_GOLDEN = Object.freeze(load("users/legacy-evm.v2.golden.json"));
+
+/**
+ * Creator profile fixtures (#1234), keyed by name so tests can pick one.
+ * `future.v3.json` is deliberately out of range: the harness asserts it is
+ * rejected on both read and write paths instead of being misread.
+ */
+export const USER_SCHEMA_FIXTURES = Object.freeze({
+  legacyEvm: Object.freeze(load("users/legacy-evm.v1.json")),
+  legacyStellar: Object.freeze(load("users/legacy-stellar.v1.json")),
+  migrated: Object.freeze(load("users/migrated.v2.json")),
+  nativeDual: Object.freeze(load("users/native-dual.v2.json")),
+  future: Object.freeze(load("users/future.v3.json")),
+});
+
 export const RECORD_SCHEMA_FIXTURES = Object.freeze({
   materials: Object.freeze([
     ...legacyMaterialFixtures.map((fixture) => fixture.record),
     load("materials/rights-metadata.v1.json"),
     load("materials/native.v2.json"),
   ]),
+  users: Object.freeze(Object.values(USER_SCHEMA_FIXTURES)),
 });

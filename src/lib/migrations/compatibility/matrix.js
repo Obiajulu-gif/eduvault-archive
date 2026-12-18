@@ -12,6 +12,9 @@ const MATERIAL_V2_REQUIRED = [
   "rightsMetadata",
 ];
 
+const USER_V1_REQUIRED = ["walletAddress", "walletAddressLower", "role", "createdAt"];
+const USER_V2_REQUIRED = [...USER_V1_REQUIRED, "stellarWalletAddress", "wallets"];
+
 export const SCHEMA_COMPATIBILITY_MATRIX = Object.freeze({
   materials: Object.freeze({
     min: 1,
@@ -19,6 +22,16 @@ export const SCHEMA_COMPATIBILITY_MATRIX = Object.freeze({
     versions: Object.freeze({
       1: Object.freeze({ required: MATERIAL_V1_REQUIRED, fixture: "fixtures/materials/v1.json" }),
       2: Object.freeze({ required: MATERIAL_V2_REQUIRED, fixture: "fixtures/materials/v2.json" }),
+    }),
+    steps: Object.freeze([Object.freeze({ from: 1, to: 2, reversible: true, irreversibleReason: null })]),
+  }),
+  // Creator profiles: dual-wallet migration (#747), fixtures added in #1234.
+  users: Object.freeze({
+    min: 1,
+    latest: 2,
+    versions: Object.freeze({
+      1: Object.freeze({ required: USER_V1_REQUIRED, fixture: "fixtures/users/v1.json" }),
+      2: Object.freeze({ required: USER_V2_REQUIRED, fixture: "fixtures/users/v2.json" }),
     }),
     steps: Object.freeze([Object.freeze({ from: 1, to: 2, reversible: true, irreversibleReason: null })]),
   }),

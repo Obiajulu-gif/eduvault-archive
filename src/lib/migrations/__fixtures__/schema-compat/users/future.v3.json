@@ -1,0 +1,10 @@
+{
+  "_id": "compat-user-future-0001",
+  "schemaVersion": 3,
+  "walletAddress": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+  "walletAddressLower": "gaazi4tcr3ty5ojhctjc2a4qsy6cjwjh5iajtgkin2er7lbnvkoccwn7",
+  "identities": [{ "kind": "stellar", "address": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7" }],
+  "role": "creator",
+  "name": "Fixture Future Creator",
+  "createdAt": "2027-01-01T00:00:00.000Z"
+}

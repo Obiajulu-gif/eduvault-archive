@@ -50,6 +50,19 @@ import {
   ExportRole,
   FieldAuthorizationError,
 } from '../../../lib/learner-export/fieldAuthorization.js';
+import {
+  describeBackpressureRejection,
+  getExpensiveOperationGate,
+} from '../../../lib/queue/expensiveOperationGate.js';
+
+// Building an export loads every purchase, refund, entitlement and progress
+// record for a learner. Bound how many run at once per instance (#1233).
+const LEARNER_EXPORT_GATE_OPTIONS = Object.freeze({
+  maxConcurrent: Number(process.env.LEARNER_EXPORT_MAX_CONCURRENT) || 2,
+  maxQueued: Number(process.env.LEARNER_EXPORT_MAX_QUEUED) || 10,
+  maxPerPrincipal: 1,
+  queueTimeoutMs: Number(process.env.LEARNER_EXPORT_QUEUE_TIMEOUT_MS) || 10_000,
+});
 
 const PRIVILEGED_SESSION_ROLES = new Map([
   ['admin', ExportRole.ADMIN],
@@ -202,7 +215,7 @@ export async function GET(request) {
       try {
         const walletRegex = new RegExp(`^${escapeRegex(targetWallet)}$`, 'i');
 
-        const privacySafeExport = await exportWithPrivacyAuthorization(
+        const buildExport = () => exportWithPrivacyAuthorization(
           async () => {
             const subjectUser = isCrossSubject
               ? await db.collection('users').findOne(
@@ -257,6 +270,11 @@ export async function GET(request) {
           { retries: 2, delayMs: 25 },
         );
 
+        // Only authenticated, authorized callers reach the gate, so rejected
+        // requests never consume export capacity (#1233).
+        const gate = getExpensiveOperationGate('learner-export', LEARNER_EXPORT_GATE_OPTIONS);
+        const privacySafeExport = await gate.run({ principal: requesterId, signal: request.signal, task: buildExport });
+
         return NextResponse.json(privacySafeExport, {
           status: 200,
           headers: {
@@ -266,6 +284,10 @@ export async function GET(request) {
           },
         });
       } catch (err) {
+        const busy = describeBackpressureRejection(err);
+        if (busy) {
+          return NextResponse.json(busy.body, { status: busy.status, headers: busy.headers });
+        }
         if (err instanceof FieldAuthorizationError) {
           return NextResponse.json(
             {
