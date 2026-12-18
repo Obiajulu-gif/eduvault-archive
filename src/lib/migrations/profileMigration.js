@@ -7,6 +7,8 @@
  * Includes read-path fallbacks to guarantee uninterrupted login and onboarding.
  */
 
+import { buildProfileV2Fields, deriveProfileWallets, PROFILE_V2_FIELDS } from './profileSchemaVersions.js';
+
 let ObjectId;
 try {
   const mongodb = await import('mongodb');
@@ -55,24 +57,15 @@ export function buildWalletLookupQuery(address) {
 export function normalizeProfileForSession(user) {
   if (!user) return user;
 
-  const primaryAddress = user.walletAddress || user.stellarWalletAddress || user.evmWalletAddress || user.wallets?.stellar || user.wallets?.evm || '';
-  const isStellar = /^G[A-Z0-9]{55}$/.test(primaryAddress);
-  const isEvm = /^0x[a-fA-F0-9]{40}$/.test(primaryAddress);
-
-  const stellarAddress = user.stellarWalletAddress || user.wallets?.stellar || (isStellar ? primaryAddress : null);
-  const evmAddress = user.evmWalletAddress || user.wallets?.evm || (isEvm ? primaryAddress.toLowerCase() : null);
+  const { primaryAddress, stellarWalletAddress, evmWalletAddress, wallets } = deriveProfileWallets(user);
 
   return {
     ...user,
     walletAddress: primaryAddress,
     walletAddressLower: primaryAddress.toLowerCase(),
-    stellarWalletAddress: stellarAddress,
-    evmWalletAddress: evmAddress,
-    wallets: {
-      stellar: stellarAddress,
-      evm: evmAddress,
-      ...(user.wallets || {}),
-    },
+    stellarWalletAddress,
+    evmWalletAddress,
+    wallets,
     schemaVersion: user.schemaVersion || 1,
   };
 }
@@ -106,14 +99,7 @@ export async function runProfileMigration(db, options = {}) {
 
     const result = await usersCollection.updateMany(
       { schemaVersion: 2 },
-      {
-        $unset: {
-          stellarWalletAddress: '',
-          evmWalletAddress: '',
-          wallets: '',
-          schemaVersion: '',
-        },
-      }
+      { $unset: Object.fromEntries(PROFILE_V2_FIELDS.map((field) => [field, ''])) }
     );
 
     await checkpointsCollection.deleteOne({ _id: CHECKPOINT_ID });
@@ -150,13 +136,8 @@ export async function runProfileMigration(db, options = {}) {
       lastProcessedId = doc._id;
       batchProcessed++;
 
-      const normalized = normalizeProfileForSession(doc);
-      const updateFields = {
-        stellarWalletAddress: normalized.stellarWalletAddress,
-        evmWalletAddress: normalized.evmWalletAddress,
-        wallets: normalized.wallets,
-        schemaVersion: 2,
-      };
+      // Same transform the schema registry and compatibility fixtures check (#1234).
+      const updateFields = buildProfileV2Fields(doc);
 
       if (dryRun) {
         if (sampleDiffs.length < 5) {

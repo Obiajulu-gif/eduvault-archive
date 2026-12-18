@@ -24,6 +24,7 @@ schemas and their ranges are discoverable at runtime via
 | Collection | min | latest | Migrations |
 | --- | --- | --- | --- |
 | `materials` | 1 | 2 | reuses [`CATALOG_MIGRATIONS`](CATALOG_SCHEMA_MIGRATIONS.md) |
+| `users` | 1 | 2 | reuses `PROFILE_MIGRATIONS` from the dual-wallet profile migration ([fixtures, #1234](schema-migration-compatibility-matrix.md#creator-profile-fixtures-1234)) |
 | *any* | — | — | `registerRecordSchema(collection, { min, latest, migrations })` |
 
 A migration is `{ up, down?, validate? }` for the step that produces version

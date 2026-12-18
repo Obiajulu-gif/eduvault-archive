@@ -1,0 +1,8 @@
+{
+  "_id": "compat-user-evm-0001",
+  "walletAddress": "0xABCDEF1234567890ABCDEF1234567890ABCDEF12",
+  "walletAddressLower": "0xabcdef1234567890abcdef1234567890abcdef12",
+  "role": "creator",
+  "name": "Fixture EVM Creator",
+  "createdAt": "2025-06-01T00:00:00.000Z"
+}
