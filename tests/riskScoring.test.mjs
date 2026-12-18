@@ -9,6 +9,10 @@ import {
   createRiskScorer,
   defaultRiskScorer,
   scoreAction,
+  evaluateRiskWithRetry,
+  createRiskPolicyManager,
+  isValidStellarStrKey,
+  STELLAR_RISK_SIGNALS,
   HIGH_IMPACT_ACTIONS,
   RISK_LEVELS,
   GATE_ACTIONS,
@@ -352,5 +356,162 @@ describe("riskScoring — authorization paths", () => {
     const authorized = scoreAction(HIGH_IMPACT_ACTIONS.ADMIN_ROLE_GRANT, {}, { actor: { role: "admin" } });
     assert.ok(authorized);
     assert.equal(authorized.action, HIGH_IMPACT_ACTIONS.ADMIN_ROLE_GRANT);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Explainable Risk Scoring Enhancements (Issue #1270)
+// ---------------------------------------------------------------------------
+
+describe("riskScoring — explainability, counterfactuals, and failure hardening (#1270)", () => {
+  it("computes shareOfScore attribution, deterministic decisionId, and actionable counterfactuals", () => {
+    const ctx = {
+      ...lowRiskCtx(),
+      actorAccountAgeDays: 0,
+      amountUsd: 1000,
+      newDevice: true,
+    };
+    const a = scoreAction(HIGH_IMPACT_ACTIONS.PURCHASE_HIGH_VALUE, ctx);
+    const b = scoreAction(HIGH_IMPACT_ACTIONS.PURCHASE_HIGH_VALUE, ctx);
+
+    assert.equal(a.decisionId, b.decisionId);
+    assert.equal(a.decisionId.length, 16);
+    assert.equal(a.degraded, false);
+    assert.deepEqual(a.failedSignals, []);
+
+    const shareSum = a.contributors.reduce((sum, c) => sum + c.shareOfScore, 0);
+    assert.ok(Math.abs(shareSum - 1.0) < 0.01, `expected shares to sum to ~1, got ${shareSum}`);
+
+    assert.ok(a.counterfactuals.length > 0, "should produce counterfactual mitigation paths");
+    const cf = a.counterfactuals[0];
+    assert.ok(cf.projectedScore < a.score);
+    assert.notEqual(cf.projectedLevel, a.level);
+  });
+
+  it("prevents NaN fail-open poisoning, handles throwing explain(), and supports failClosedOnSignalError", () => {
+    const scorer = createRiskScorer({
+      failClosedOnSignalError: true,
+      extraSignals: [
+        {
+          id: "nan_signal",
+          weight: 0.4,
+          actions: null,
+          evaluate: () => Number.NaN,
+          explain: () => "never",
+        },
+        {
+          id: "throwing_explain",
+          weight: 0.2,
+          actions: null,
+          evaluate: () => 1.0,
+          explain: () => { throw new Error("formatter crash"); },
+        },
+      ],
+    });
+
+    const result = scorer.score(HIGH_IMPACT_ACTIONS.PURCHASE_HIGH_VALUE, lowRiskCtx());
+    assert.ok(Number.isFinite(result.score));
+    assert.equal(result.degraded, true);
+    assert.deepEqual(result.failedSignals, ["nan_signal"]);
+    assert.ok(result.score > 0.3, `fail-closed penalty should elevate score, got ${result.score}`);
+
+    const expSig = result.contributors.find((c) => c.signalId === "throwing_explain");
+    assert.ok(expSig && expSig.rationale.includes("explanation fallback"));
+  });
+
+  it("rejects inverted thresholds and duplicate signal IDs at construction", () => {
+    assert.throws(
+      () => createRiskScorer({ thresholds: { medium: 0.7, high: 0.5, critical: 0.9 } }),
+      RangeError
+    );
+    assert.throws(
+      () => createRiskScorer({
+        extraSignals: [{ id: "new_account", weight: 0.1, actions: null, evaluate: () => 0, explain: () => "" }],
+      }),
+      /Duplicate signal id/
+    );
+  });
+
+  it("evaluates Stellar-domain risk signals (StrKey, clawback/revocable flags, trustlines, sequence replays)", () => {
+    const validG = "GBRPYHIL2CI3FNQ4BXLFMNDLFJUNPU2HY3ZMFSHONUCEOASW7QC7OX2H";
+    const validC = "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC";
+    assert.equal(isValidStellarStrKey(validG), true);
+    assert.equal(isValidStellarStrKey(validC), true);
+    assert.equal(isValidStellarStrKey("0x1234567890abcdef"), false);
+    // Rejects syntactically shaped StrKeys with invalid SEP-23 CRC16-XModem checksums
+    assert.equal(isValidStellarStrKey("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), false);
+    assert.equal(isValidStellarStrKey("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), false);
+
+    const stellarScorer = createRiskScorer({ extraSignals: STELLAR_RISK_SIGNALS });
+    const result = stellarScorer.score(HIGH_IMPACT_ACTIONS.WALLET_WITHDRAWAL, {
+      ...lowRiskCtx(),
+      stellarAddress: "INVALID_ADDRESS",
+      assetCode: "USDC",
+      hasTrustline: false,
+      stellarIssuerFlags: { auth_clawback_enabled: true, auth_revocable: true },
+      stellarSequenceMismatch: true,
+    });
+
+    const firedIds = new Set(result.contributors.map((c) => c.signalId));
+    assert.ok(firedIds.has("stellar_invalid_strkey"));
+    assert.ok(firedIds.has("stellar_issuer_control_flags"));
+    assert.ok(firedIds.has("stellar_trustline_missing"));
+    assert.ok(firedIds.has("stellar_tx_replay_anomaly"));
+    assert.ok(result.level === RISK_LEVELS.MEDIUM || result.level === RISK_LEVELS.HIGH || result.level === RISK_LEVELS.CRITICAL);
+  });
+
+  it("supports bounded retries on async context enrichment and enforces actor authorization", async () => {
+    let calls = 0;
+    const result = await evaluateRiskWithRetry({
+      action: HIGH_IMPACT_ACTIONS.PURCHASE_HIGH_VALUE,
+      actor: { id: "svc-risk", role: "service" },
+      maxRetries: 3,
+      retryDelayMs: 5,
+      enrichContext: async () => {
+        calls++;
+        if (calls === 1) throw new Error("Transient Horizon timeout");
+        return lowRiskCtx();
+      },
+    });
+
+    assert.equal(calls, 2);
+    assert.equal(result.retryCount, 1);
+    assert.equal(result.level, RISK_LEVELS.LOW);
+
+    await assert.rejects(
+      () =>
+        evaluateRiskWithRetry({
+          action: HIGH_IMPACT_ACTIONS.PURCHASE_HIGH_VALUE,
+          actor: { id: "learner-1", role: "learner" },
+          enrichContext: async () => lowRiskCtx(),
+        }),
+      RiskScoringAuthorizationError
+    );
+  });
+
+  it("supports authorized versioned policy updates and O(1) rollback", () => {
+    const manager = createRiskPolicyManager();
+    const v1 = manager.getActive().policyVersion;
+
+    assert.throws(
+      () => manager.updatePolicy({ thresholds: { medium: 0.25, high: 0.55, critical: 0.80 } }, { role: "creator" }),
+      RiskScoringAuthorizationError
+    );
+
+    const updated = manager.updatePolicy(
+      { thresholds: { medium: 0.25, high: 0.55, critical: 0.80 } },
+      { id: "admin-1", role: "admin" }
+    );
+    assert.notEqual(updated.policyVersion, v1);
+    assert.equal(manager.listVersions().length, 2);
+
+    assert.throws(
+      () => manager.rollbackTo(v1, { role: "student" }),
+      RiskScoringAuthorizationError
+    );
+
+    const rolledBack = manager.rollbackTo(v1, { id: "admin-1", role: "admin" });
+    assert.equal(rolledBack.policyVersion, v1);
+    assert.equal(manager.getActive().policyVersion, v1);
   });
 });

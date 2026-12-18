@@ -89,10 +89,49 @@ export const FEATURE_FLAG_REGISTRY = Object.freeze({
 /** Env var prefix — a flag `FOO` is read from `FEATURE_FLAG_FOO`. */
 const ENV_PREFIX = 'FEATURE_FLAG_';
 
+/** MongoDB collection storing runtime emergency-disablement and rollout overrides. */
+export const OVERRIDE_COLLECTION = 'feature_flag_overrides';
+
 /** Values treated as "enabled" (case-insensitive). */
 const TRUTHY = new Set(['true', '1', 'yes', 'on']);
 /** Values treated as "disabled" (case-insensitive). */
 const FALSY = new Set(['false', '0', 'no', 'off']);
+
+function assertRegisteredFlag(key) {
+  const definition = FEATURE_FLAG_REGISTRY[key];
+  if (!definition) {
+    throw new Error(`Unknown feature flag: ${key}`);
+  }
+  return definition;
+}
+
+async function withBoundedRetries(fn, { retries = 2, delayMs = 25, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) } = {}) {
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await fn(attempt);
+    } catch (err) {
+      lastError = err;
+      if (attempt < retries) {
+        await sleep(delayMs * 2 ** attempt);
+      }
+    }
+  }
+  throw lastError;
+}
+
+async function withOptionalTimeout(promise, timeoutMs) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) return promise;
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Feature flag DB lookup timed out after ${timeoutMs}ms`)), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeout]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /**
  * Read a single flag's current value.
@@ -105,10 +144,7 @@ const FALSY = new Set(['false', '0', 'no', 'off']);
  * @returns {boolean}
  */
 export function isFeatureFlagEnabled(key) {
-  const definition = FEATURE_FLAG_REGISTRY[key];
-  if (!definition) {
-    throw new Error(`Unknown feature flag: ${key}`);
-  }
+  const definition = assertRegisteredFlag(key);
 
   const raw = process.env[`${ENV_PREFIX}${key}`];
   if (raw === undefined || raw.trim() === '') {
@@ -130,10 +166,7 @@ export function isFeatureFlagEnabled(key) {
  * @returns {FeatureFlagDefinition & { enabled: boolean, source: 'env' | 'default' }}
  */
 export function getFeatureFlag(key) {
-  const definition = FEATURE_FLAG_REGISTRY[key];
-  if (!definition) {
-    throw new Error(`Unknown feature flag: ${key}`);
-  }
+  const definition = assertRegisteredFlag(key);
 
   const raw = process.env[`${ENV_PREFIX}${key}`];
   const source = raw !== undefined && raw.trim() !== '' ? 'env' : 'default';
@@ -152,10 +185,218 @@ export function listFeatureFlags() {
   );
 }
 
-// Rollout guard exports (#964)
+/**
+ * Resolve a single flag with precedence: DB override -> env var -> safe default.
+ *
+ * Fail-safe invariant: if DB is unavailable, times out, or stores a malformed
+ * non-boolean override, falls back to env/default and NEVER accidentally enables
+ * a disabled flag.
+ *
+ * @param {string} key
+ * @param {object|null} db
+ * @param {{ timeoutMs?: number }} [options]
+ * @returns {Promise<{ enabled: boolean, source: 'override' | 'env' | 'default', overriddenBy: string|null, reason: string|null, updatedAt: Date|string|null }>}
+ */
+export async function resolveFeatureFlag(key, db, { timeoutMs = 2000 } = {}) {
+  const base = getFeatureFlag(key);
+
+  if (!db || typeof db.collection !== 'function') {
+    return {
+      enabled: base.enabled,
+      source: base.source,
+      overriddenBy: null,
+      reason: null,
+      updatedAt: null,
+    };
+  }
+
+  try {
+    const col = db.collection(OVERRIDE_COLLECTION);
+    if (!col || typeof col.findOne !== 'function') {
+      return { enabled: base.enabled, source: base.source, overriddenBy: null, reason: null, updatedAt: null };
+    }
+    const override = await withOptionalTimeout(col.findOne({ key }), timeoutMs);
+    if (override && typeof override.enabled === 'boolean') {
+      return {
+        enabled: override.enabled,
+        source: 'override',
+        overriddenBy: override.updatedBy ?? null,
+        reason: override.reason ?? null,
+        updatedAt: override.updatedAt ?? null,
+      };
+    }
+  } catch {
+    // DB failure falls back safely to env/default (never enables a disabled flag).
+  }
+
+  return {
+    enabled: base.enabled,
+    source: base.source,
+    overriddenBy: null,
+    reason: null,
+    updatedAt: null,
+  };
+}
+
+/**
+ * Persist a runtime override (emergency disablement or staged enablement) with
+ * idempotent atomic upsert and bounded retries on transient DB errors.
+ *
+ * @param {string} key
+ * @param {boolean} enabled
+ * @param {object} db
+ * @param {{ updatedBy?: string|null, reason?: string|null, retries?: number, delayMs?: number, sleep?: Function }} [options]
+ */
+export async function setFeatureFlagOverride(key, enabled, db, options = {}) {
+  assertRegisteredFlag(key);
+  if (typeof enabled !== 'boolean') {
+    throw new TypeError(`enabled must be a boolean for feature flag ${key}`);
+  }
+  if (!db || typeof db.collection !== 'function') {
+    throw new Error('Database handle is required to set a feature flag override');
+  }
+
+  const { updatedBy = null, reason = null, retries = 2, delayMs = 25, sleep } = options;
+  const col = db.collection(OVERRIDE_COLLECTION);
+  const doc = {
+    key,
+    enabled,
+    updatedBy: updatedBy ?? null,
+    reason: reason ?? null,
+    updatedAt: new Date(),
+  };
+
+  await withBoundedRetries(
+    () => col.updateOne({ key }, { $set: doc }, { upsert: true }),
+    { retries, delayMs, sleep },
+  );
+
+  return doc;
+}
+
+/**
+ * Remove a runtime override so the flag reverts cleanly to env var / safe default.
+ * Returns true if an override existed and was deleted, false otherwise (idempotent).
+ *
+ * @param {string} key
+ * @param {object} db
+ * @param {{ retries?: number, delayMs?: number, sleep?: Function }} [options]
+ * @returns {Promise<boolean>}
+ */
+export async function clearFeatureFlagOverride(key, db, options = {}) {
+  assertRegisteredFlag(key);
+  if (!db || typeof db.collection !== 'function') {
+    throw new Error('Database handle is required to clear a feature flag override');
+  }
+
+  const { retries = 2, delayMs = 25, sleep } = options;
+  const col = db.collection(OVERRIDE_COLLECTION);
+  const res = await withBoundedRetries(() => col.deleteOne({ key }), { retries, delayMs, sleep });
+  return Boolean(res?.deletedCount > 0);
+}
+
+/**
+ * List all registered flags with DB overrides resolved.
+ * Uses a single O(K) collection scan + Map index when supported by the DB driver
+ * (avoiding N+1 round-trips), and falls back cleanly for minimal test doubles.
+ *
+ * @param {object|null} db
+ * @returns {Promise<Array<FeatureFlagDefinition & { enabled: boolean, source: 'override' | 'env' | 'default', overriddenBy: string|null, reason: string|null, updatedAt: Date|string|null }>>}
+ */
+export async function listFeatureFlagsResolved(db) {
+  const definitions = Object.values(FEATURE_FLAG_REGISTRY);
+
+  if (db && typeof db.collection === 'function') {
+    const col = db.collection(OVERRIDE_COLLECTION);
+    if (col && typeof col.find === 'function') {
+      try {
+        const docs = await col.find({}).toArray();
+        const byKey = new Map();
+        for (const doc of docs) {
+          if (doc && typeof doc.key === 'string' && typeof doc.enabled === 'boolean') {
+            byKey.set(doc.key, doc);
+          }
+        }
+        return definitions.map((def) => {
+          const override = byKey.get(def.key);
+          if (override) {
+            return {
+              ...def,
+              enabled: override.enabled,
+              source: 'override',
+              overriddenBy: override.updatedBy ?? null,
+              reason: override.reason ?? null,
+              updatedAt: override.updatedAt ?? null,
+            };
+          }
+          const base = getFeatureFlag(def.key);
+          return { ...base, overriddenBy: null, reason: null, updatedAt: null };
+        });
+      } catch {
+        // Fall through to safe per-flag fallback
+      }
+    }
+  }
+
+  return Promise.all(
+    definitions.map(async (def) => {
+      const resolved = await resolveFeatureFlag(def.key, db);
+      return { ...def, ...resolved };
+    }),
+  );
+}
+
+/**
+ * Route-level feature guardrail wrapper.
+ * Validates the flag key eagerly at wrap time, evaluates DB override -> env -> default
+ * at request time, and fails closed with 503 FEATURE_DISABLED when off.
+ *
+ * @param {string} key
+ * @param {Function} handler
+ * @param {{ getDb?: Function, responseFactory?: Function }} [deps]
+ */
+export function withFeatureGuard(key, handler, deps = {}) {
+  assertRegisteredFlag(key);
+  if (typeof handler !== 'function') {
+    throw new TypeError('withFeatureGuard requires a route handler function');
+  }
+
+  return async function featureGuardedRoute(request, context) {
+    let db = null;
+    try {
+      const dbLoader = deps.getDb || (await import('@/lib/mongodb')).getDb;
+      db = await dbLoader();
+    } catch {
+      db = null;
+    }
+
+    const resolved = await resolveFeatureFlag(key, db);
+    if (!resolved.enabled) {
+      const body = {
+        error: {
+          code: 'FEATURE_DISABLED',
+          message: `Feature ${key} is currently disabled.`,
+          retryable: false,
+        },
+      };
+      if (typeof deps.responseFactory === 'function') {
+        return deps.responseFactory(body, { status: 503 });
+      }
+      const { NextResponse } = await import('next/server');
+      return NextResponse.json(body, { status: 503 });
+    }
+
+    return handler(request, context);
+  };
+}
+
+// Rollout guard exports (#964, #1152, #1267)
 export {
   FeatureRolloutGuard,
   ROLLOUT_STATUS,
+  ROLLOUT_AUTHORIZED_ROLES,
+  RolloutAuthorizationError,
+  assertRolloutGuardAuthorized,
   computePrincipalBucket,
 } from './featureFlags/rolloutGuard.js';
 
