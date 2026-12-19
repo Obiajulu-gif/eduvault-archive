@@ -6,6 +6,7 @@ import {
   quarantineDeadLetter,
   retryDeadLetter,
   classifyIndexerError,
+  reprocessDeadLetters,
 } from '../../src/lib/indexer/stellarIndexer.js';
 import { COLLECTIONS } from '../../src/lib/backend/schemaContracts.js';
 
@@ -175,6 +176,17 @@ test('duplicate event handling remains idempotent during operator retry', async 
 test('classifyIndexerError still distinguishes transient and poison failures', () => {
   assert.equal(classifyIndexerError({ code: 'ETIMEDOUT' }), 'transient');
   assert.equal(classifyIndexerError({ message: 'invalid payload' }), 'poison');
+});
+
+test('batch reprocess leaves poison events in the dead-letter queue', async () => {
+  const { db, deadLetters } = createDeadLetterDb([
+    { _id: 'poison-batch', status: 'failed', raw: 'not-json', parsed: null, lastError: 'old error' },
+  ]);
+
+  const result = await reprocessDeadLetters(db, { statuses: ['failed'], limit: 10 });
+  assert.equal(result.reprocessed.length, 0);
+  assert.equal(deadLetters.get('poison-batch').status, 'failed');
+  assert.match(deadLetters.get('poison-batch').lastError, /could not be parsed/i);
 });
 
 test('inspectDeadLetter reports whether a retry would be accepted without writing', async () => {
