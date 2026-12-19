@@ -259,6 +259,25 @@ describe("Async Error Recovery Accessibility (#1089)", () => {
   });
 
   describe("Loading and async state handling", () => {
+    it("keeps keyboard focus and async status synchronized during retry", () => {
+      const status = document.createElement("div");
+      status.setAttribute("role", "status");
+      status.setAttribute("aria-live", "polite");
+      status.setAttribute("aria-busy", "true");
+      const retry = document.createElement("button");
+      retry.textContent = "Retry";
+      retry.focus();
+
+      status.textContent = "Retrying request";
+      expect(document.activeElement).toBe(retry);
+      expect(status.getAttribute("aria-busy")).toBe("true");
+      expect(status.textContent).toBe("Retrying request");
+
+      status.removeAttribute("aria-busy");
+      status.textContent = "Retry succeeded";
+      expect(status.textContent).toBe("Retry succeeded");
+    });
+
     it("should disable form submission during async operation", () => {
       const submitBtn = document.createElement("button");
       submitBtn.type = "submit";
