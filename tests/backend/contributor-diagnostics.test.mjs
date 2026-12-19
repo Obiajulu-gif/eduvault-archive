@@ -8,6 +8,7 @@ import {
   ENVIRONMENT_KEYS,
 } from '../../src/lib/health/contributorDiagnostics.js';
 import { DEPENDENCY_STATUS } from '../../src/lib/health/dependencyChecker.js';
+import { classifySetupError, SETUP_STATUS, buildSetupReport } from '../../src/lib/health/setupFailureDiagnostics.js';
 
 describe('contributor diagnostics (#1154)', () => {
   describe('normal path', () => {
@@ -129,6 +130,30 @@ describe('contributor diagnostics (#1154)', () => {
       });
       assert.equal(report.status, DEPENDENCY_STATUS.UNAVAILABLE);
       assert.equal(report.retryable, true);
+    });
+  });
+
+  describe('setup diagnostic edge paths', () => {
+    it('classifies service outages as retryable and credential failures as authorization failures', () => {
+      const outage = classifySetupError(Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }));
+      assert.equal(outage.retryable, true);
+      assert.equal(outage.code, 'SERVICE_UNREACHABLE');
+
+      const auth = classifySetupError(Object.assign(new Error('authentication failed'), { code: 'EAUTH' }));
+      assert.equal(auth.retryable, false);
+      assert.equal(auth.code, 'CREDENTIALS_REJECTED');
+    });
+
+    it('builds stable setup reports for ready, retry, and action-required states', () => {
+      assert.equal(buildSetupReport({ failures: [], probes: [] }).status, SETUP_STATUS.READY);
+      assert.equal(buildSetupReport({
+        failures: [],
+        probes: [{ code: 'SERVICE_UNREACHABLE', status: 'retry_later', retryable: true }],
+      }).status, SETUP_STATUS.RETRY_LATER);
+      assert.equal(buildSetupReport({
+        failures: [{ code: 'CREDENTIALS_REJECTED', category: 'authorization', message: 'rejected', remediation: 'fix', retryable: false }],
+        probes: [],
+      }).status, SETUP_STATUS.ACTION_REQUIRED);
     });
   });
 
