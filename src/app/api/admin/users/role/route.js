@@ -12,6 +12,7 @@ import {
   VALID_ROLES,
 } from '@/lib/auth/permissionDiff'
 import { revokeUserSessions, SECURITY_EVENT_TYPES } from '@/lib/auth/sessionRevocation'
+import { PERMISSION_CHANGE, permissionInvalidator, subjectIdsOf } from '@/lib/cache/permissionInvalidation'
 
 const ALLOWED_ROLES = new Set(VALID_ROLES)
 
@@ -152,6 +153,14 @@ const diff = computePermissionDiff({
       reason: `Role changed from ${target.role} to ${role}`,
       actor,
     })
+
+    // Failures are queued for retry; the committed role change is not undone.
+    await permissionInvalidator
+      .invalidate(
+        { type: PERMISSION_CHANGE.ROLE_CHANGED, subjectIds: subjectIdsOf(target) },
+        { actor: { id: actor, role: 'admin' } },
+      )
+      .catch((error) => console.error('permission cache invalidation failed:', error.code || error.message))
 
     await appendAuditRecord({
       db,

@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { ObjectId } from "mongodb";
 import { COLLECTIONS } from "../backend/schemaContracts.js";
+import { sanitizeText } from "../status/publicStatusModel.js";
 
 /**
  * User-visible operation history (#882).
@@ -18,8 +19,8 @@ import { COLLECTIONS } from "../backend/schemaContracts.js";
  *   owner    it touched a resource the user owns (e.g. their refund)
  *
  * Redaction is allow-list as well. Each event exposes only its registered
- * `details` keys. Maintainer and system actors are reported as "eduvault",
- * never by id, and internal fields (actorProof, intentHash, before/after
+ * `details` keys, and only primitive values of them (see `toDetailValue`).
+ * Maintainer and system actors are reported as "eduvault", never by id, and internal fields (actorProof, intentHash, before/after
  * snapshots, hashes, operation ids, reasons, correlation ids) are never read
  * into the response.
  *
@@ -180,7 +181,11 @@ function toObjectIds(ids) {
   return ids.filter((id) => ObjectId.isValid(id) && String(new ObjectId(id)) === id).map((id) => new ObjectId(id));
 }
 
-/** Titles for referenced materials that still exist and are not soft-deleted. */
+/**
+ * Titles for referenced materials that still exist and are not soft-deleted.
+ * Titles only enrich an event, so a failed lookup degrades to `null` (events
+ * are shown without `title`/`available`) instead of failing the whole page.
+ */
 async function loadMaterialTitles(db, records) {
   const ids = [
     ...new Set(
@@ -190,17 +195,35 @@ async function loadMaterialTitles(db, records) {
     ),
   ];
   if (!ids.length) return new Map();
-  const rows = await db
-    .collection(COLLECTIONS.materials)
-    .find({ _id: { $in: toObjectIds(ids) }, isDeleted: { $ne: true } }, { projection: { title: 1 } })
-    .toArray();
-  return new Map(rows.map((row) => [String(row._id), row.title ?? null]));
+  try {
+    const rows = await db
+      .collection(COLLECTIONS.materials)
+      .find({ _id: { $in: toObjectIds(ids) }, isDeleted: { $ne: true } }, { projection: { title: 1 } })
+      .toArray();
+    return new Map(rows.map((row) => [String(row._id), row.title ?? null]));
+  } catch {
+    return null;
+  }
+}
+
+const MAX_DETAIL_LENGTH = 128;
+
+/**
+ * A registered detail key can still hold anything the writer stored. Only
+ * short, secret-scrubbed primitives are shown: nested objects, arrays and
+ * other types are dropped, never serialized.
+ */
+function toDetailValue(value) {
+  if (typeof value === "string") return sanitizeText(value).slice(0, MAX_DETAIL_LENGTH);
+  if (typeof value?.toHexString === "function") return value.toHexString();
+  if (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) return value;
+  return undefined;
 }
 
 function toResource(definition, record, materialTitles) {
   if (!definition.resource || record.target?.type !== definition.resource) return null;
   const id = String(record.target.id);
-  if (definition.resource !== "material") return { type: definition.resource, id };
+  if (definition.resource !== "material" || materialTitles === null) return { type: definition.resource, id };
   return materialTitles.has(id)
     ? { type: "material", id, title: materialTitles.get(id), available: true }
     : { type: "material", id, available: false };
@@ -210,8 +233,8 @@ function toHistoryEvent(record, identitySet, materialTitles) {
   const definition = OPERATION_HISTORY_EVENTS[record.action];
   const details = {};
   for (const key of definition.details) {
-    const value = record.result?.[key];
-    if (value !== undefined && value !== null) details[key] = value;
+    const value = toDetailValue(record.result?.[key]);
+    if (value !== undefined) details[key] = value;
   }
   return {
     id: String(record._id),
