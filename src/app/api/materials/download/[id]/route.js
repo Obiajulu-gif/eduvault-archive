@@ -14,7 +14,7 @@ import { resolveFromGateways } from '@/lib/storage/pinningService'
 export async function GET(req, { params }) {
   return withApiHardening(
     req,
-    { route: "material-download", rateLimit: { limit: 60, windowMs: 60_000 } },
+    { route: "material-download", rateLimit: { limit: 60, windowMs: 60_000 }, burstScope: "download" },
     async () => {
       try {
         const { id } = await params;
