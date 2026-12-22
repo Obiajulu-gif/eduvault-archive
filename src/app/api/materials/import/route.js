@@ -12,6 +12,7 @@ import { buildImportProvenance, recordProvenanceRevision, TRANSFORM_VERSIONS } f
 import { sanitizeString } from "@/lib/api/validation";
 import { invalidateCatalogCache } from "@/lib/cache/redis";
 import { notify } from "@/lib/notifications/notifications";
+import { assertActorQuota, consumeActorQuota, UserQuotaError } from "@/lib/quotaManager";
 
 export const runtime = "nodejs";
 
@@ -64,7 +65,7 @@ export async function POST(request) {
         // duplicates.
         const invalidRows = plan.rows
           .filter((r) => r.action === "error")
-          .map(({ row, errors }) => ({ row, errors }));
+          .map(({ row, errors, conflict }) => ({ row, errors, ...(conflict ? { conflict } : {}) }));
         const report = {
           dryRun: validation.dryRun,
           total: validation.total,
@@ -124,6 +125,18 @@ export async function POST(request) {
               ? `Nothing written: ${quarantinedRows.length} row(s) quarantined, the rest were already imported`
               : "Nothing to write: every row is already imported",
           });
+        }
+
+        // Dry runs return above without consuming resources. A committed import
+        // reserves compute and indexing capacity for each create/update row.
+        try {
+          await assertActorQuota(db, userAddress, "compute", writeRows.length);
+          await assertActorQuota(db, userAddress, "indexing", writeRows.length);
+          await consumeActorQuota(db, userAddress, "compute", writeRows.length);
+          await consumeActorQuota(db, userAddress, "indexing", writeRows.length);
+        } catch (quotaError) {
+          if (!(quotaError instanceof UserQuotaError)) throw quotaError;
+          return NextResponse.json({ error: quotaError.message, resource: quotaError.resource }, { status: 429 });
         }
 
         const quarantineCol = db.collection("quarantine");
@@ -321,6 +334,9 @@ export async function POST(request) {
           },
         }, { status: !partial ? 201 : created + updated > 0 ? 207 : 500 });
       } catch (err) {
+        if (err instanceof UserQuotaError) {
+          return NextResponse.json({ error: err.message, resource: err.resource }, { status: 429 });
+        }
         if (err instanceof ImportValidationError) {
           return NextResponse.json({ error: err.message, details: err.details }, { status: 400 });
         }

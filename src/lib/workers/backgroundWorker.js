@@ -3,6 +3,13 @@
 // dead-letter handling, distributed leases, and execution tracing.
 
 import crypto from 'node:crypto';
+import {
+  assertCorrelationAuthorized,
+  captureWorkerCorrelationContext,
+  createCorrelatedFetch,
+  getCurrentCorrelationId,
+  runWorkerWithCorrelation,
+} from '../api/correlationPropagation.js';
 
 export const BACKGROUND_JOBS_COLLECTION = 'background_jobs';
 
@@ -137,12 +144,14 @@ export function computeBackoffTime(attemptCount, config = DEFAULT_RETRY_CONFIG) 
  * @param {number} attempt
  * @returns {object} Structured error context
  */
-export function formatErrorContext(err, attempt) {
+export function formatErrorContext(err, attempt, correlationId = null) {
+  const activeCorrelationId = correlationId ?? getCurrentCorrelationId();
   if (!err) {
     return {
       message: 'Unknown error',
       failedAt: new Date(),
       attempt,
+      ...(activeCorrelationId ? { correlationId: activeCorrelationId } : {}),
     };
   }
 
@@ -153,6 +162,7 @@ export function formatErrorContext(err, attempt) {
     stack: err.stack || null,
     failedAt: new Date(),
     attempt,
+    ...(activeCorrelationId ? { correlationId: activeCorrelationId } : {}),
   };
 }
 
@@ -176,6 +186,9 @@ export async function enqueueJob({
   idempotencyKey = null,
   maxAttempts = DEFAULT_RETRY_CONFIG.maxAttempts,
   retryConfig = {},
+  correlationId = null,
+  traceparent = null,
+  parentCorrelationId = null,
   db = null,
 } = {}) {
   if (!name || typeof name !== 'string') {
@@ -193,11 +206,19 @@ export async function enqueueJob({
     : now;
 
   const jobId = crypto.randomUUID();
+  const trace = captureWorkerCorrelationContext({
+    correlationId,
+    traceparent,
+    parentCorrelationId,
+  });
 
   const jobDocument = {
     jobId,
     name,
     payload,
+    correlationId: trace.correlationId,
+    traceparent: trace.traceparent,
+    parentCorrelationId: trace.parentCorrelationId,
     status: 'pending',
     attemptCount: 0,
     maxAttempts: Number.isInteger(maxAttempts) ? maxAttempts : DEFAULT_RETRY_CONFIG.maxAttempts,
@@ -304,10 +325,17 @@ export async function leaseNextJob({
  * @param {object} options
  * @returns {Promise<object|null>}
  */
-export async function completeJob(jobId, result = null, { workerId = null, db = null } = {}) {
+export async function completeJob(jobId, result = null, { workerId = null, correlationId = null, db = null } = {}) {
   const database = await resolveDb(db);
   const collection = database.collection(BACKGROUND_JOBS_COLLECTION);
   const now = new Date();
+
+  const existing = await collection.findOne({ jobId });
+  if (existing?.status === 'cancel_requested' || existing?.status === 'cancelled') {
+    return markJobCancelled(jobId, { workerId, result, db: database });
+  }
+
+  const resolvedCorrelationId = correlationId ?? existing?.correlationId ?? getCurrentCorrelationId();
 
   const update = {
     $set: {
@@ -324,6 +352,7 @@ export async function completeJob(jobId, result = null, { workerId = null, db = 
         finishedAt: now,
         status: 'completed',
         error: null,
+        ...(resolvedCorrelationId ? { correlationId: resolvedCorrelationId } : {}),
       },
     },
   };
@@ -343,7 +372,7 @@ export async function completeJob(jobId, result = null, { workerId = null, db = 
  * @param {object} options
  * @returns {Promise<object|null>}
  */
-export async function failJob(jobId, error, { workerId = null, db = null } = {}) {
+export async function failJob(jobId, error, { workerId = null, correlationId = null, db = null } = {}) {
   const database = await resolveDb(db);
   const collection = database.collection(BACKGROUND_JOBS_COLLECTION);
   const now = new Date();
@@ -352,10 +381,14 @@ export async function failJob(jobId, error, { workerId = null, db = null } = {})
   if (!job) {
     throw new Error(`Job not found: ${jobId}`);
   }
+  if (job.status === 'cancel_requested' || job.status === 'cancelled') {
+    return markJobCancelled(jobId, { workerId, db: database });
+  }
 
   const currentAttempt = job.attemptCount || 1;
   const maxAttempts = job.maxAttempts || DEFAULT_RETRY_CONFIG.maxAttempts;
-  const errorContext = formatErrorContext(error, currentAttempt);
+  const resolvedCorrelationId = correlationId ?? job.correlationId ?? getCurrentCorrelationId();
+  const errorContext = formatErrorContext(error, currentAttempt, resolvedCorrelationId);
 
   const attemptLog = {
     attempt: currentAttempt,
@@ -363,6 +396,7 @@ export async function failJob(jobId, error, { workerId = null, db = null } = {})
     finishedAt: now,
     status: 'failed',
     error: errorContext,
+    ...(resolvedCorrelationId ? { correlationId: resolvedCorrelationId } : {}),
   };
 
   if (currentAttempt < maxAttempts) {
@@ -417,32 +451,47 @@ export async function failJob(jobId, error, { workerId = null, db = null } = {})
  * @param {object} options
  * @returns {Promise<{ success: boolean, result?: any, error?: any }>}
  */
-export async function executeJob(job, { workerId = 'default-worker', db = null } = {}) {
-  const handler = await getJobHandler(job.name);
+export async function executeJob(job, { workerId = 'default-worker', db = null, fetchImpl = globalThis.fetch } = {}) {
+  return runWorkerWithCorrelation(job, async (traceContext) => {
+    const handler = await getJobHandler(job.name);
 
-  if (!handler) {
-    const error = new Error(`No handler registered for job type "${job.name}"`);
-    await failJob(job.jobId, error, { workerId, db });
-    return { success: false, error };
-  }
+    if (!handler) {
+      const error = new Error(`No handler registered for job type "${job.name}"`);
+      await failJob(job.jobId, error, { workerId, correlationId: traceContext.correlationId, db });
+      return { success: false, error, correlationId: traceContext.correlationId };
+    }
 
-  try {
-    const database = await resolveDb(db);
-    const context = {
-      jobId: job.jobId,
-      name: job.name,
-      attemptCount: job.attemptCount,
-      workerId,
-      db: database,
-    };
+    try {
+      const database = await resolveDb(db);
+      const context = {
+        jobId: job.jobId,
+        name: job.name,
+        attemptCount: job.attemptCount,
+        workerId,
+        db: database,
+        correlationId: traceContext.correlationId,
+        traceparent: traceContext.traceparent,
+        correlatedFetch: createCorrelatedFetch(fetchImpl),
+      };
 
-    const result = await handler(job.payload, context);
-    await completeJob(job.jobId, result, { workerId, db: database });
-    return { success: true, result };
-  } catch (err) {
-    await failJob(job.jobId, err, { workerId, db });
-    return { success: false, error: err };
-  }
+      const result = await handler(job.payload, context);
+      await completeJob(job.jobId, result, { workerId, correlationId: traceContext.correlationId, db: database });
+      return {
+        success: true,
+        result,
+        correlationId: traceContext.correlationId,
+        traceparent: traceContext.traceparent,
+      };
+    } catch (err) {
+      await failJob(job.jobId, err, { workerId, correlationId: traceContext.correlationId, db });
+      return {
+        success: false,
+        error: err,
+        correlationId: traceContext.correlationId,
+        traceparent: traceContext.traceparent,
+      };
+    }
+  });
 }
 
 /**
@@ -466,10 +515,141 @@ export async function processNextJob({
     processed: true,
     jobId: job.jobId,
     name: job.name,
+    correlationId: execution.correlationId ?? job.correlationId ?? null,
+    traceparent: execution.traceparent ?? job.traceparent ?? null,
     success: execution.success,
     result: execution.result,
     error: execution.error,
   };
+}
+
+/**
+ * Cancel a pending or running background job safely.
+ *
+ * Cancellation is cooperative for running jobs: we mark the job as
+ * `cancel_requested` so workers can observe it and stop at a safe boundary.
+ * Pending jobs transition to `cancelled` immediately. Terminal jobs are
+ * returned unchanged. Optional cleanupFn runs only after the cancellation
+ * state is persisted, so cleanup is never executed against a still-runnable job.
+ */
+export async function cancelJob(jobId, {
+  workerId = null,
+  reason = 'cancelled_by_request',
+  cleanupFn = null,
+  db = null,
+} = {}) {
+  if (!jobId || typeof jobId !== 'string') {
+    throw new TypeError('jobId must be a non-empty string');
+  }
+  if (cleanupFn !== null && typeof cleanupFn !== 'function') {
+    throw new TypeError('cleanupFn must be a function when provided');
+  }
+
+  const database = await resolveDb(db);
+  const collection = database.collection(BACKGROUND_JOBS_COLLECTION);
+  const now = new Date();
+  const job = await collection.findOne({ jobId });
+  if (!job) return { cancelled: false, job: null, reason: 'not_found' };
+
+  const terminal = new Set(['completed', 'cancelled', 'dead_letter']);
+  if (terminal.has(job.status)) {
+    return { cancelled: false, job, reason: `already_${job.status}` };
+  }
+
+  const nextStatus = job.status === 'running' ? 'cancel_requested' : 'cancelled';
+  const update = {
+    $set: {
+      status: nextStatus,
+      cancelRequestedAt: job.cancelRequestedAt || now,
+      cancelRequestedBy: workerId || job.cancelRequestedBy || 'system',
+      cancelReason: reason,
+      updatedAt: now,
+      ...(nextStatus === 'cancelled'
+        ? { completedAt: now, lockedUntil: null, lockedBy: null }
+        : {}),
+    },
+    $push: {
+      attempts: {
+        attempt: job.attemptCount || 0,
+        workerId,
+        finishedAt: now,
+        status: nextStatus,
+        error: { message: reason, name: 'Cancellation', code: 'JOB_CANCELLED', failedAt: now, attempt: job.attemptCount || 0 },
+      },
+    },
+  };
+
+  const updatedDoc = await collection.findOneAndUpdate({ jobId }, update, { returnDocument: 'after' });
+  const updated = updatedDoc?.value || updatedDoc;
+
+  let cleanup = null;
+  if (cleanupFn && updated?.status === 'cancelled') {
+    try {
+      cleanup = await cleanupFn({ job: updated, db: database, now: new Date() });
+      await collection.updateOne(
+        { jobId },
+        { $set: { cleanup: { status: 'completed', completedAt: new Date(), result: cleanup ?? null }, updatedAt: new Date() } }
+      );
+    } catch (cleanupError) {
+      await collection.updateOne(
+        { jobId },
+        {
+          $set: {
+            cleanup: {
+              status: 'failed',
+              failedAt: new Date(),
+              error: formatErrorContext(cleanupError, updated.attemptCount || 0),
+            },
+            updatedAt: new Date(),
+          },
+        }
+      );
+      return { cancelled: true, job: await collection.findOne({ jobId }), cleanup: { status: 'failed' } };
+    }
+  }
+
+  return { cancelled: true, job: await collection.findOne({ jobId }), cleanup };
+}
+
+/** Returns true when a running job has been asked to cancel. */
+export async function isJobCancellationRequested(jobId, { db = null } = {}) {
+  if (!jobId) return false;
+  const database = await resolveDb(db);
+  const job = await database.collection(BACKGROUND_JOBS_COLLECTION).findOne(
+    { jobId },
+    { projection: { status: 1 } }
+  );
+  return job?.status === 'cancel_requested' || job?.status === 'cancelled';
+}
+
+/** Persist a terminal cancelled state for a job that cooperatively stopped. */
+export async function markJobCancelled(jobId, { workerId = null, result = null, db = null } = {}) {
+  const database = await resolveDb(db);
+  const collection = database.collection(BACKGROUND_JOBS_COLLECTION);
+  const now = new Date();
+  const updated = await collection.findOneAndUpdate(
+    { jobId, status: { $in: ['running', 'cancel_requested', 'pending'] } },
+    {
+      $set: {
+        status: 'cancelled',
+        completedAt: now,
+        lockedUntil: null,
+        lockedBy: null,
+        updatedAt: now,
+        ...(result !== null ? { result } : {}),
+      },
+      $push: {
+        attempts: {
+          workerId,
+          finishedAt: now,
+          status: 'cancelled',
+          error: null,
+        },
+      },
+    },
+    { returnDocument: 'after' }
+  );
+  return updated?.value || updated;
 }
 
 /**
@@ -479,13 +659,16 @@ export async function processNextJob({
  * @param {object} [options]
  * @returns {Promise<object|null>}
  */
-export async function inspectJob(jobId, { db = null } = {}) {
+export async function inspectJob(jobId, { db = null, actor = null } = {}) {
+  if (actor !== null) {
+    assertCorrelationAuthorized(actor, { action: 'jobs:inspect' });
+  }
   const database = await resolveDb(db);
   return database.collection(BACKGROUND_JOBS_COLLECTION).findOne({ jobId });
 }
 
 /**
- * List jobs with optional filtering by status, name, and pagination.
+ * List jobs with optional filtering by status, name, correlationId, and pagination.
  *
  * @param {object} filterOptions
  * @returns {Promise<{ jobs: object[], total: number }>}
@@ -493,16 +676,22 @@ export async function inspectJob(jobId, { db = null } = {}) {
 export async function listJobs({
   status = null,
   name = null,
+  correlationId = null,
+  actor = null,
   limit = 20,
   skip = 0,
   db = null,
 } = {}) {
+  if (actor !== null) {
+    assertCorrelationAuthorized(actor, { action: 'trace:read' });
+  }
   const database = await resolveDb(db);
   const collection = database.collection(BACKGROUND_JOBS_COLLECTION);
 
   const query = {};
   if (status) query.status = status;
   if (name) query.name = name;
+  if (correlationId) query.correlationId = correlationId;
 
   const [jobs, total] = await Promise.all([
     collection
@@ -520,16 +709,23 @@ export async function listJobs({
 /**
  * Manually retry a failed or dead-lettered job.
  * Resets status to pending, clears lock, and resets or adjusts attempt counter.
+ * Preserves the originating correlationId and records any operator retryCorrelationId.
  *
  * @param {string} jobId
  * @param {object} options
  * @param {boolean} [options.resetAttempts=true] - If true, resets attemptCount to 0
+ * @param {object|null} [options.actor=null] - Optional operator actor for authorization
+ * @param {string|null} [options.retryCorrelationId=null] - Operator request correlation ID
  * @returns {Promise<object|null>}
  */
-export async function retryJob(jobId, { resetAttempts = true, db = null } = {}) {
+export async function retryJob(jobId, { resetAttempts = true, actor = null, retryCorrelationId = null, db = null } = {}) {
+  if (actor !== null) {
+    assertCorrelationAuthorized(actor, { action: 'jobs:retry' });
+  }
   const database = await resolveDb(db);
   const collection = database.collection(BACKGROUND_JOBS_COLLECTION);
   const now = new Date();
+  const operatorCorrelationId = retryCorrelationId ?? getCurrentCorrelationId();
 
   const update = {
     $set: {
@@ -538,6 +734,7 @@ export async function retryJob(jobId, { resetAttempts = true, db = null } = {}) 
       lockedUntil: null,
       lockedBy: null,
       updatedAt: now,
+      ...(operatorCorrelationId ? { lastRetryCorrelationId: operatorCorrelationId } : {}),
     },
   };
 
@@ -555,19 +752,33 @@ export async function retryJob(jobId, { resetAttempts = true, db = null } = {}) 
 }
 
 /**
- * Batch reprocess dead-letter jobs.
+ * Batch reprocess dead-letter jobs while preserving each job's original correlationId.
  *
  * @param {object} options
- * @returns {Promise<{ retriedCount: number }>}
+ * @returns {Promise<{ retriedCount: number, correlationId?: string|null }>}
  */
-export async function reprocessDeadLetters({ jobNames = null, limit = 50, db = null } = {}) {
+export async function reprocessDeadLetters({
+  jobNames = null,
+  correlationId = null,
+  actor = null,
+  retryCorrelationId = null,
+  limit = 50,
+  db = null,
+} = {}) {
+  if (actor !== null) {
+    assertCorrelationAuthorized(actor, { action: 'jobs:retry' });
+  }
   const database = await resolveDb(db);
   const collection = database.collection(BACKGROUND_JOBS_COLLECTION);
   const now = new Date();
+  const operatorCorrelationId = retryCorrelationId ?? getCurrentCorrelationId();
 
   const query = { status: 'dead_letter' };
   if (Array.isArray(jobNames) && jobNames.length > 0) {
     query.name = { $in: jobNames };
+  }
+  if (correlationId) {
+    query.correlationId = correlationId;
   }
 
   const deadLetters = await collection
@@ -588,11 +799,12 @@ export async function reprocessDeadLetters({ jobNames = null, limit = 50, db = n
           lockedBy: null,
           attemptCount: 0,
           updatedAt: now,
+          ...(operatorCorrelationId ? { lastRetryCorrelationId: operatorCorrelationId } : {}),
         },
       }
     );
     retriedCount++;
   }
 
-  return { retriedCount };
+  return { retriedCount, ...(operatorCorrelationId ? { retryCorrelationId: operatorCorrelationId } : {}) };
 }

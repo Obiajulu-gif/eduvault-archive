@@ -11,10 +11,75 @@ import {
 } from "@/lib/purchases/access";
 import { broadcastPurchaseEvent } from '@/lib/webhooks/sender';
 import { sendReceiptIfEligible } from '@/lib/email';
-import { createCheckoutQuote, consumeCheckoutQuote } from '@/lib/checkout/quotes';
+import {
+  createCheckoutQuote,
+  consumeCheckoutQuote,
+  validateCheckoutQuote,
+  STALE_QUOTE_REASONS,
+} from '@/lib/checkout/quotes';
 import { buildAnalyticsEvent, recordServerAnalyticsEvent } from '@/lib/backend/analyticsEvents';
 import { appendCriticalMutation } from '@/lib/backend/auditLedger';
 import { withTelemetryRoute, ACTOR_TYPES } from '@/lib/monitoring/telemetry';
+import { AppError, isAppError } from '@/lib/errors/AppError.js';
+import { renderErrorResponse, renderProblemResponse } from '@/lib/errors/renderErrorResponse.js';
+import {
+  applyRateLimitHeaders,
+  buildBlockedBody,
+  checkoutAbuseController,
+  extractClientIp,
+  verifyCheckoutActor,
+} from '@/lib/checkout/checkoutAbuseControl';
+import { renderUserSafeErrorBody } from '@/lib/errors/userSafeError.js';
+import { getCorrelationId } from '@/lib/errors/correlation.js';
+
+const MAX_PRE_SIGN_BUFFER_MS = 60 * 1000;
+
+function renderStaleQuoteResponse(validation, req) {
+  const reasonToCode = {
+    [STALE_QUOTE_REASONS.BUYER_MISMATCH]: "AUTH_WALLET_MISMATCH",
+    [STALE_QUOTE_REASONS.QUOTE_EXPIRED]: "SETTLEMENT_QUOTE_EXPIRED",
+    [STALE_QUOTE_REASONS.QUOTE_EXPIRING_SOON]: "SETTLEMENT_QUOTE_EXPIRED",
+    [STALE_QUOTE_REASONS.MATERIAL_ARCHIVED]: "NOT_FOUND_MATERIAL",
+    [STALE_QUOTE_REASONS.MATERIAL_UNAVAILABLE]: "NOT_FOUND_MATERIAL",
+    [STALE_QUOTE_REASONS.TERMS_CHANGED]: "CONFLICT_STATE",
+    [STALE_QUOTE_REASONS.QUOTE_CONSUMED]: "CONFLICT_STATE",
+    [STALE_QUOTE_REASONS.QUOTE_NOT_FOUND]: "CONFLICT_STATE",
+    [STALE_QUOTE_REASONS.MATERIAL_MISMATCH]: "CONFLICT_STATE",
+  };
+
+  const reasonToMessage = {
+    [STALE_QUOTE_REASONS.BUYER_MISMATCH]: "This checkout quote belongs to a different wallet address. Refresh to request a quote for your active wallet.",
+    [STALE_QUOTE_REASONS.QUOTE_EXPIRED]: "Checkout quote expired before signing. Refresh to get a new quote.",
+    [STALE_QUOTE_REASONS.QUOTE_EXPIRING_SOON]: "Checkout quote is about to expire before signing can complete. Refresh to get a new quote.",
+    [STALE_QUOTE_REASONS.MATERIAL_ARCHIVED]: "This material has been archived and is no longer available for purchase.",
+    [STALE_QUOTE_REASONS.MATERIAL_UNAVAILABLE]: "This material is no longer available for purchase.",
+    [STALE_QUOTE_REASONS.TERMS_CHANGED]: "Listing terms changed after your quote was issued. Refresh your quote to review the updated terms before signing.",
+    [STALE_QUOTE_REASONS.QUOTE_CONSUMED]: "This checkout quote has already been used. Refresh to request a new quote.",
+    [STALE_QUOTE_REASONS.QUOTE_NOT_FOUND]: "Checkout quote could not be found. Refresh to request a new quote.",
+    [STALE_QUOTE_REASONS.MATERIAL_MISMATCH]: "Checkout quote does not match this material. Refresh to request a new quote.",
+  };
+
+  const code = reasonToCode[validation.reason] || "CONFLICT_STATE";
+  const correlationId = req ? getCorrelationId(req) : null;
+  const instance = req ? new URL(req.url).pathname : "";
+  const body = renderUserSafeErrorBody(new AppError(code), { correlationId, instance });
+
+  body.error = reasonToMessage[validation.reason] || body.error;
+  body.fresh = false;
+  body.stale = true;
+  body.reason = validation.reason;
+  body.canRefresh = Boolean(validation.canRefresh);
+  body.checkedAt = validation.checkedAt;
+  if (validation.expiresAt) body.expiresAt = validation.expiresAt;
+  if (validation.changedFields) body.changedFields = validation.changedFields;
+  if (validation.quoteTerms) body.quoteTerms = validation.quoteTerms;
+  if (validation.currentTerms) body.currentTerms = validation.currentTerms;
+
+  const headers = { "Content-Type": "application/problem+json" };
+  if (correlationId) headers["X-Correlation-Id"] = correlationId;
+
+  return NextResponse.json(body, { status: body.status, headers });
+}
 
 function duplicateKey(error) {
   return error?.code === 11000;
@@ -117,7 +182,7 @@ export async function GET(req) {
   try {
     const user = await getUserFromCookie(req);
     if (!user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+      return renderProblemResponse("AUTH_UNAUTHENTICATED", req, "Unauthorized");
     }
 
     const db = await getDb();
@@ -132,7 +197,7 @@ export async function GET(req) {
     return NextResponse.json(purchases);
   } catch (err) {
     console.error("GET /api/purchase error:", err);
-    return NextResponse.json({ error: "Server error" }, { status: 500 });
+    return renderErrorResponse(err, { request: req, legacyError: "Server error" });
   }
 }
 
@@ -142,32 +207,155 @@ async function handlePost(req) {
     const db = await getDb();
     const body = await req.json();
 
-    const { materialId, signedXdr, email, transactionHash, amount, asset, quoteId, action, buyerAddress: bodyBuyerAddress } = body;
-    const buyerAddress = normalizeBuyerAddress(
-      user?.walletAddress || user?.address || user?.id || bodyBuyerAddress
+    const {
+      materialId,
+      signedXdr,
+      email,
+      transactionHash,
+      amount,
+      asset,
+      quoteId,
+      action,
+      minRemainingMs,
+      buyerAddress: bodyBuyerAddress,
+      creatorAddress,
+    } = body;
+    const actorCheck = verifyCheckoutActor({
+      user,
+      claimedWallet: bodyBuyerAddress,
+      requireAuth: false,
+    });
+    if (!actorCheck.ok) {
+      return NextResponse.json(
+        { error: actorCheck.error, code: actorCheck.code, mutation: 'purchase' },
+        { status: actorCheck.status }
+      );
+    }
+
+    const sessionBuyerAddress = normalizeBuyerAddress(
+      user?.walletAddress || user?.address || user?.id
     );
+    const requestedBuyerAddress = normalizeBuyerAddress(bodyBuyerAddress);
+    const buyerAddress = sessionBuyerAddress || requestedBuyerAddress;
     const paymentCompleted = Boolean(transactionHash || signedXdr);
 
     if (!materialId) {
-      return NextResponse.json({ error: "Missing materialId" }, { status: 400 });
+      return renderProblemResponse("VALIDATION_FIELD", req, "Missing materialId");
+    }
+
+    if (sessionBuyerAddress && requestedBuyerAddress && sessionBuyerAddress !== requestedBuyerAddress) {
+      return renderProblemResponse(
+        "AUTH_WALLET_MISMATCH",
+        req,
+        "Connected wallet address does not match your authenticated session."
+      );
     }
 
     if (!buyerAddress) {
-      return NextResponse.json({ error: user ? "Missing buyer address" : "Unauthorized" }, { status: user ? 400 : 401 });
+      return renderProblemResponse(
+        user ? "VALIDATION_FIELD" : "AUTH_UNAUTHENTICATED",
+        req,
+        user ? "Missing buyer address" : "Unauthorized"
+      );
+    }
+
+    const clientIp = extractClientIp(req);
+    const idempotencyKey =
+      body.idempotencyKey || req.headers.get('idempotency-key') || req.headers.get('x-idempotency-key') || undefined;
+    const abuseCtx = {
+      mutation: 'purchase',
+      wallet: buyerAddress,
+      ip: clientIp,
+      target: String(materialId),
+      counterparty: typeof creatorAddress === 'string' ? creatorAddress : undefined,
+      txHash: typeof transactionHash === 'string' ? transactionHash : undefined,
+      idempotencyKey,
+      path: '/api/purchase',
+      method: 'POST',
+    };
+    const abuseDecision = checkoutAbuseController.evaluate(abuseCtx);
+    if (!abuseDecision.allowed) {
+      const blockedRes = NextResponse.json(
+        buildBlockedBody(abuseDecision, 'purchase'),
+        { status: abuseDecision.statusCode || 429 }
+      );
+      return applyRateLimitHeaders(blockedRes, abuseDecision);
     }
 
     if (action === 'quote') {
       const quote = await createCheckoutQuote(db, { materialId, buyerAddress });
-      return NextResponse.json({ quoteId: quote.quoteId, materialId: quote.materialId, ...quote.terms, expiresAt: quote.expiresAt }, { status: 201 });
+      checkoutAbuseController.recordOutcome(abuseCtx, true);
+      const quoteRes = NextResponse.json(
+        {
+          quoteId: quote.quoteId,
+          materialId: quote.materialId,
+          buyerAddress: quote.buyerAddress,
+          ...quote.terms,
+          expiresAt: quote.expiresAt,
+        },
+        { status: 201 }
+      );
+      return applyRateLimitHeaders(quoteRes, abuseDecision);
+    }
+
+    if (action === 'validate_quote') {
+      if (!quoteId) {
+        checkoutAbuseController.recordOutcome(abuseCtx, false);
+        return applyRateLimitHeaders(
+          renderProblemResponse("VALIDATION_FIELD", req, "Missing quoteId"),
+          abuseDecision
+        );
+      }
+
+      const clampedBufferMs = Math.min(
+        MAX_PRE_SIGN_BUFFER_MS,
+        Math.max(0, Number(minRemainingMs) || 0)
+      );
+      const validation = await validateCheckoutQuote(db, {
+        quoteId,
+        materialId,
+        buyerAddress,
+        minRemainingMs: clampedBufferMs,
+      });
+
+      if (!validation.fresh) {
+        checkoutAbuseController.recordOutcome(abuseCtx, false);
+        return applyRateLimitHeaders(renderStaleQuoteResponse(validation, req), abuseDecision);
+      }
+
+      checkoutAbuseController.recordOutcome(abuseCtx, true);
+      const validationRes = NextResponse.json(
+        {
+          fresh: true,
+          stale: false,
+          quoteId: validation.quote.quoteId,
+          materialId: validation.quote.materialId,
+          buyerAddress: validation.quote.buyerAddress,
+          ...validation.quote.terms,
+          expiresAt: validation.expiresAt,
+          remainingMs: validation.remainingMs,
+          checkedAt: validation.checkedAt,
+        },
+        { status: 200 }
+      );
+      return applyRateLimitHeaders(validationRes, abuseDecision);
     }
 
     const existing = await db.collection('purchases').findOne({ buyerAddress, materialId });
     if (existing && isCompletedPurchaseStatus(existing.status)) {
-      return respondForExistingPurchase(db, existing, { materialId, buyerAddress, paymentCompleted, transactionHash, signedXdr, amount, asset, email });
+      checkoutAbuseController.recordOutcome(abuseCtx, true);
+      const existingRes = await respondForExistingPurchase(db, existing, { materialId, buyerAddress, paymentCompleted, transactionHash, signedXdr, amount, asset, email });
+      return applyRateLimitHeaders(existingRes, abuseDecision);
     }
 
     if (paymentCompleted && !quoteId) {
-      return NextResponse.json({ error: 'A valid checkout quote is required. Refresh the listing and try again.' }, { status: 409 });
+      checkoutAbuseController.recordOutcome(abuseCtx, false);
+      const conflictRes = renderProblemResponse(
+        "CONFLICT_STATE",
+        req,
+        "A valid checkout quote is required. Refresh the listing and try again."
+      );
+      return applyRateLimitHeaders(conflictRes, abuseDecision);
     }
 
     let quote = null;
@@ -175,7 +363,18 @@ async function handlePost(req) {
       try {
         quote = await consumeCheckoutQuote(db, { quoteId, materialId, buyerAddress });
       } catch (error) {
-        return NextResponse.json({ error: error.message, code: error.code }, { status: 409 });
+        checkoutAbuseController.recordOutcome(abuseCtx, false);
+        const code = error?.code === "QUOTE_EXPIRED"
+          ? "SETTLEMENT_QUOTE_EXPIRED"
+          : "CONFLICT_STATE";
+        const quoteErrRes = renderProblemResponse(
+          code,
+          req,
+          code === "SETTLEMENT_QUOTE_EXPIRED"
+            ? "Checkout quote expired. Refresh the listing to get a new quote."
+            : "Checkout quote is invalid or already used."
+        );
+        return applyRateLimitHeaders(quoteErrRes, abuseDecision);
       }
     }
 
@@ -254,13 +453,20 @@ async function handlePost(req) {
       broadcastPurchaseEvent(materialId, purchaseRecord);
     }
 
-    return NextResponse.json(
+    checkoutAbuseController.recordOutcome(abuseCtx, true);
+    const successRes = NextResponse.json(
       { success: paymentCompleted, purchaseId: result.insertedId, purchase: { ...purchaseRecord, _id: result.insertedId }, access },
       { status: paymentCompleted ? 201 : 202 }
     );
+    return applyRateLimitHeaders(successRes, abuseDecision);
   } catch (err) {
     console.error("POST /api/purchase error:", err);
-    return NextResponse.json({ error: "Server error" }, { status: 500 });
+    return renderErrorResponse(
+      isAppError(err)
+        ? err
+        : new AppError("INTERNAL", { cause: err }),
+      { request: req, legacyError: "Server error" }
+    );
   }
 }
 

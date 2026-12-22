@@ -39,12 +39,26 @@ import { getUserFromCookie } from '@/lib/api/auth';
 import { normalizeBuyerAddress } from '@/lib/purchases/access';
 import {
   generateCapabilityToken,
+  verifyCapabilityToken,
   CAPABILITY_TTL_MS,
+  CAPABILITY_MIN_TTL_MS,
+  CAPABILITY_MAX_TTL_MS,
   CAPABILITY_MAX_BYTES,
 } from '@/lib/downloads/capabilityToken';
+import { parseByteRangeParam, validateExpiryLimit } from '@/lib/downloads/signedDownloadAuth';
 import { recordDownloadAccess } from '@/lib/downloads/accessLog';
+import {
+  applyBurstHeaders,
+  buildBurstBlockedBody,
+  downloadBurstController,
+  persistDownloadBurstSignal,
+} from '@/lib/downloads/downloadBurstTelemetry';
 import { buildAnalyticsEvent, enqueueAnalyticsEvent } from '@/lib/backend/analyticsEvents';
 import { withTelemetryRoute, ACTOR_TYPES } from '@/lib/monitoring/telemetry';
+import { renderProblemResponse } from '@/lib/errors/renderErrorResponse.js';
+import { AppError } from '@/lib/errors/AppError.js';
+import { withApiErrorHandling } from '@/lib/api/hardening';
+import { captureException } from '@/lib/sentry';
 
 export { CAPABILITY_TTL_MS, CAPABILITY_MAX_BYTES };
 
@@ -65,29 +79,50 @@ async function handleGet(request) {
   // ── 1. Validate params
 
   if (!materialId) {
-    return NextResponse.json(
-      { error: 'Missing materialId' },
-      { status: 400 }
-    );
+    return renderProblemResponse("VALIDATION_FIELD", request, "Missing materialId");
   }
 
   // ── 2. Authenticate user from session cookie
 
   const user = await getUserFromCookie(request);
   if (!user) {
-    return NextResponse.json({ error: 'Authentication required' }, { status: 401 });
+    return renderProblemResponse("AUTH_UNAUTHENTICATED", request, "Authentication required");
   }
 
   const userAddress = normalizeBuyerAddress(user.walletAddress || user.address || user.id);
   if (!userAddress) {
-    return NextResponse.json({ error: 'No wallet address on account' }, { status: 400 });
+    return renderProblemResponse("VALIDATION_FIELD", request, "No wallet address on account");
   }
 
   if (buyerAddressParam && buyerAddressParam.toLowerCase() !== userAddress.toLowerCase()) {
-    return NextResponse.json({ error: 'Forbidden: Cannot request downloads for other accounts' }, { status: 403 });
+    return renderProblemResponse("AUTH_FORBIDDEN", request, "Forbidden: Cannot request downloads for other accounts");
   }
 
   const buyerAddress = buyerAddressParam || userAddress;
+
+  // ── 2b. Download burst telemetry / rate limit (#1214)
+  //
+  // Runs before the material lookup and entitlement check so a runaway or
+  // scraping client is counted (and in `enforce` mode stopped) before it can
+  // burn DB and entitlement work. In the default `shadow` mode this only
+  // records + emits signals and never changes the response.
+  const burst = downloadBurstController.evaluate({
+    actor: buyerAddress,
+    ip: ipAddress,
+    materialId,
+    route: 'material-download',
+    method: 'GET',
+  });
+
+  if (!burst.allowed) {
+    return applyBurstHeaders(
+      NextResponse.json(buildBurstBlockedBody(burst), {
+        status: 429,
+        headers: { 'Cache-Control': 'private, no-store' },
+      }),
+      burst
+    );
+  }
 
   // ── 3. Fetch material record to get CID
 
@@ -105,17 +140,22 @@ async function handleGet(request) {
       material = await db.collection('materials').findOne({ _id: new ObjectId(materialId) });
     }
   } catch (err) {
-    console.error('[download] DB error fetching material:', err);
-    return NextResponse.json({ error: 'Material lookup failed' }, { status: 503 });
+    captureException(err, { route: "material-download", method: "GET" });
+    return renderProblemResponse("ENTITLEMENT_UNAVAILABLE", request, "Material lookup failed");
   }
 
   if (!material) {
-    return NextResponse.json({ error: 'Material not found' }, { status: 404 });
+    return renderProblemResponse("NOT_FOUND", request, "Material not found");
   }
 
   // ── 4. Verify access via the single entitlement policy boundary
 
-  const decision = await authorizeMaterialAccess({ db, material, buyerAddress });
+  let decision;
+  try {
+    decision = await authorizeMaterialAccess({ db, material, buyerAddress });
+  } catch (error) {
+    throw new AppError("ENTITLEMENT_UNAVAILABLE", { cause: error });
+  }
 
   if (!decision.allowed) {
     await recordDownloadAccess(db, {
@@ -126,15 +166,30 @@ async function handleGet(request) {
       ipAddress,
     });
 
-    return NextResponse.json(
-      {
-        error: decision.state === 'unavailable' ? 'Entitlement verification unavailable' : 'Unlicensed Access',
-        detail:
-          decision.state === 'unavailable'
-            ? 'Could not confirm your entitlement right now. Please try again shortly.'
-            : 'You do not hold an active entitlement for this material. Please purchase it first.',
-      },
-      { status: decision.httpStatus }
+    // Authorization-path telemetry: a run of denials from one subject is the
+    // signature of entitlement probing (guessing material ids) and is the only
+    // burst signal a block/limit alone would never surface (#1214).
+    const denialBurst = downloadBurstController.evaluate({
+      actor: buyerAddress,
+      ip: ipAddress,
+      materialId,
+      route: 'material-download',
+      method: 'GET',
+      denied: true,
+    });
+    await persistDownloadBurstSignal(db, denialBurst);
+
+    const code = decision.state === 'unavailable'
+      ? "ENTITLEMENT_UNAVAILABLE"
+      : decision.httpStatus === 402
+        ? "ENTITLEMENT_PURCHASE_REQUIRED"
+        : "ENTITLEMENT_REQUIRED";
+    return renderProblemResponse(
+      code,
+      request,
+      decision.state === 'unavailable'
+        ? "Entitlement verification unavailable"
+        : "Unlicensed Access"
     );
   }
 
@@ -143,34 +198,68 @@ async function handleGet(request) {
   const cid = material.ipfsCid ?? material.cid ?? material.fileHash ?? material.storageKey ?? material.fileUrl ?? '';
 
   if (!cid) {
-    return NextResponse.json(
-      { error: 'Material has no associated file CID' },
-      { status: 404 }
-    );
+    return renderProblemResponse("STORAGE_NOT_FOUND", request, "Material has no associated file CID");
   }
 
   // ── 5. Generate a signed capability token and return the capability URL
 
-  // Parse byte range if provided (e.g. "0-1023")
-  let byteRangeStart = 0;
-  let byteRangeEnd = null;
-  if (rangeParam && /^(\d+)-(\d+)$/.test(rangeParam)) {
-    byteRangeStart = parseInt(rangeParam.split('-')[0], 10);
-    byteRangeEnd = parseInt(rangeParam.split('-')[1], 10);
-    if (byteRangeEnd < byteRangeStart) {
-      return NextResponse.json({ error: 'Invalid byte range: end must be >= start' }, { status: 400 });
+  // Parse and strictly validate byte range if provided (e.g. "0-1023")
+  const parsedRange = parseByteRangeParam(rangeParam);
+  if (!parsedRange.ok) {
+    return renderProblemResponse("VALIDATION_FIELD", request, parsedRange.message);
+  }
+  const { byteRangeStart, byteRangeEnd, rangeSize } = parsedRange;
+
+  // Validate optional maxBytes override
+  const maxBytesParam = searchParams.get('maxBytes');
+  let requestedMaxBytes = null;
+  if (maxBytesParam !== null && maxBytesParam !== '') {
+    requestedMaxBytes = Number.parseInt(maxBytesParam, 10);
+    if (!Number.isSafeInteger(requestedMaxBytes) || requestedMaxBytes <= 0) {
+      return renderProblemResponse("VALIDATION_FIELD", request, "Invalid maxBytes: must be a positive integer");
+    }
+    if (requestedMaxBytes > CAPABILITY_MAX_BYTES) {
+      return renderProblemResponse(
+        "VALIDATION_RANGE_TOO_LARGE",
+        request,
+        `Requested maxBytes exceeds maximum capability quota of ${CAPABILITY_MAX_BYTES / 1_000_000}MB`
+      );
     }
   }
 
-  // Compute the byte range size
-  const rangeSize = (byteRangeEnd !== null ? byteRangeEnd - byteRangeStart + 1 : null);
+  // Validate optional expiresInMs override within [CAPABILITY_MIN_TTL_MS, CAPABILITY_MAX_TTL_MS]
+  const expiresInMsParam = searchParams.get('expiresInMs');
+  const ttlCheck = validateExpiryLimit(
+    expiresInMsParam !== null && expiresInMsParam !== '' ? Number(expiresInMsParam) : undefined,
+    {
+      defaultTtlMs: CAPABILITY_TTL_MS,
+      minTtlMs: CAPABILITY_MIN_TTL_MS,
+      maxTtlMs: CAPABILITY_MAX_TTL_MS,
+    }
+  );
+  if (!ttlCheck.ok) {
+    return renderProblemResponse(
+      "VALIDATION_FIELD",
+      request,
+      `Invalid expiresInMs: must be between ${CAPABILITY_MIN_TTL_MS}ms and ${CAPABILITY_MAX_TTL_MS}ms`
+    );
+  }
+  const effectiveTtlMs = ttlCheck.ttlMs;
 
   // Enforce per-capability quota: never exceed CAPABILITY_MAX_BYTES
-  let effectiveByteRangeQuota = CAPABILITY_MAX_BYTES;
+  let effectiveByteRangeQuota = requestedMaxBytes ?? CAPABILITY_MAX_BYTES;
   if (rangeSize && rangeSize > CAPABILITY_MAX_BYTES) {
-    return NextResponse.json(
-      { error: `Requested byte range exceeds maximum capability quota of ${CAPABILITY_MAX_BYTES / 1_000_000}MB` },
-      { status: 413 }
+    return renderProblemResponse(
+      "VALIDATION_RANGE_TOO_LARGE",
+      request,
+      `Requested byte range exceeds maximum capability quota of ${CAPABILITY_MAX_BYTES / 1_000_000}MB`
+    );
+  }
+  if (rangeSize && rangeSize > effectiveByteRangeQuota) {
+    return renderProblemResponse(
+      "VALIDATION_RANGE_TOO_LARGE",
+      request,
+      "Requested byte range exceeds requested maxBytes limit"
     );
   }
   if (rangeSize) {
@@ -178,20 +267,26 @@ async function handleGet(request) {
   }
 
   // Generate a signed capability token bound to buyer, material, byte
-  // range, and nonce — the signature covers every field, so none of them
-  // can be tampered with once issued (#675).
+  // range, byte limit, expiry limit, and nonce (#675).
   const { token: capabilityToken, payload: capabilityPayload } = generateCapabilityToken({
     buyer: buyerAddress,
     material: materialId,
     byteRangeStart,
     byteRangeEnd: byteRangeEnd !== null ? byteRangeEnd : undefined,
+    maxBytes: effectiveByteRangeQuota,
+    ttlMs: effectiveTtlMs,
     nonce,
   });
 
   // Build the IPFS gateway URL with capability parameters
-  const baseGatewayUrl = /^https?:\/\//.test(cid)
-    ? cid
-    : (await resolveFromGateways(cid, getPinningProviders())).url;
+  let baseGatewayUrl;
+  try {
+    baseGatewayUrl = /^https?:\/\//.test(cid)
+      ? cid
+      : (await resolveFromGateways(cid, getPinningProviders())).url;
+  } catch (error) {
+    throw new AppError("STORAGE_UNAVAILABLE", { cause: error });
+  }
   const capabilityQuery = new URLSearchParams({
     // Signed capability token
     cap: capabilityToken,
@@ -216,6 +311,8 @@ async function handleGet(request) {
     capabilityId: capabilityPayload.jti,
     ipAddress,
   });
+  // Persist any burst signal raised by this attempt (best effort, never throws).
+  await persistDownloadBurstSignal(db, burst);
   await enqueueAnalyticsEvent({
     db,
     event: buildAnalyticsEvent({
@@ -231,7 +328,7 @@ async function handleGet(request) {
     }),
   });
 
-  return NextResponse.json(
+  const response = NextResponse.json(
     {
       ok: true,
       materialId,
@@ -245,7 +342,9 @@ async function handleGet(request) {
         byteRangeEnd: byteRangeEnd !== null ? byteRangeEnd : null,
         nonce,
         quotaBytes: effectiveByteRangeQuota,
-        expiresInMs: CAPABILITY_TTL_MS,
+        maxBytes: effectiveByteRangeQuota,
+        expiresInMs: effectiveTtlMs,
+        expiresAt: new Date(capabilityPayload.exp).toISOString(),
       },
     },
     {
@@ -259,6 +358,231 @@ async function handleGet(request) {
       },
     }
   );
+
+  // Rate-limit/burst headers on the happy path too: a client that is close to
+  // the limit should be able to see it coming instead of discovering it as a
+  // 429 after the fact.
+  return applyBurstHeaders(response, burst);
 }
 
-export const GET = withTelemetryRoute('material.download', ACTOR_TYPES.USER, handleGet);
+async function handlePost(request) {
+  const user = await getUserFromCookie(request);
+  if (!user) {
+    return renderProblemResponse("AUTH_UNAUTHENTICATED", request, "Authentication required");
+  }
+
+  const userAddress = normalizeBuyerAddress(user.walletAddress || user.address || user.id);
+  if (!userAddress) {
+    return renderProblemResponse("VALIDATION_FIELD", request, "No wallet address on account");
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return renderProblemResponse("VALIDATION_FIELD", request, "Invalid JSON request body");
+  }
+
+  const { token, materialId, requestedBytes, range } = body ?? {};
+  if (!token || typeof token !== 'string') {
+    return renderProblemResponse("VALIDATION_FIELD", request, "Missing signed download token");
+  }
+
+  // ── Download burst telemetry (#1214): verification is the second half of a
+  // download, so it is counted on the same actor/ip window as issuance. One
+  // download therefore costs two attempts; the thresholds account for that.
+  const ipAddress = clientIpFrom(request);
+  const burst = downloadBurstController.evaluate({
+    actor: userAddress,
+    ip: ipAddress,
+    materialId: typeof materialId === 'string' ? materialId : undefined,
+    route: 'material-download-verify',
+    method: 'POST',
+  });
+
+  if (!burst.allowed) {
+    return applyBurstHeaders(
+      NextResponse.json(buildBurstBlockedBody(burst), {
+        status: 429,
+        headers: { 'Cache-Control': 'private, no-store' },
+      }),
+      burst
+    );
+  }
+
+  let requestedRangeStart;
+  let requestedRangeEnd;
+  if (range !== undefined && range !== null && range !== '') {
+    const parsed = parseByteRangeParam(range);
+    if (!parsed.ok) {
+      return renderProblemResponse("VALIDATION_FIELD", request, parsed.message);
+    }
+    requestedRangeStart = parsed.byteRangeStart;
+    requestedRangeEnd = parsed.byteRangeEnd;
+  }
+
+  const verification = verifyCapabilityToken(token, {
+    buyerAddress: userAddress,
+    materialId: materialId || undefined,
+    requestedBytes,
+    requestedRangeStart,
+    requestedRangeEnd,
+  });
+
+  if (!verification.valid) {
+    // Invalid capability verification is a denial for burst purposes: an
+    // endless stream of rejected tokens is either a broken client or somebody
+    // brute-forcing capability parameters, and both need to be visible.
+    downloadBurstController.evaluate({
+      actor: userAddress,
+      ip: ipAddress,
+      materialId: typeof materialId === 'string' ? materialId : undefined,
+      route: 'material-download-verify',
+      method: 'POST',
+      denied: true,
+    });
+    const status =
+      verification.reason === 'expired'
+        ? 410
+        : verification.reason === 'requested_bytes_exceed_limit' ||
+            verification.reason === 'requested_range_out_of_bounds' ||
+            verification.reason === 'byte_range_exceeds_max'
+          ? 416
+          : 403;
+    return NextResponse.json(
+      {
+        ok: false,
+        authorized: false,
+        error: verification.reason === 'expired'
+          ? 'Download authorization expired'
+          : status === 416
+            ? 'Requested byte range or size exceeds authorized limit'
+            : 'Download authorization rejected',
+      },
+      { status }
+    );
+  }
+
+  return applyBurstHeaders(
+    NextResponse.json(
+      {
+        ok: true,
+        authorized: true,
+        materialId: verification.payload.material,
+        capabilityId: verification.payload.jti,
+        maxBytes: verification.payload.maxBytes ?? verification.payload.byteRangeQuota,
+        expiresAt: new Date(verification.payload.exp).toISOString(),
+      },
+      {
+        headers: {
+          'Cache-Control': 'private, no-store',
+        },
+      }
+    ),
+    burst
+  );
+}
+
+async function handlePost(request) {
+  const user = await getUserFromCookie(request);
+  if (!user) {
+    return renderProblemResponse("AUTH_UNAUTHENTICATED", request, "Authentication required");
+  }
+
+  const userAddress = normalizeBuyerAddress(user.walletAddress || user.address || user.id);
+  if (!userAddress) {
+    return renderProblemResponse("VALIDATION_FIELD", request, "No wallet address on account");
+  }
+
+  let body;
+  try {
+    body = await request.json();
+  } catch {
+    return renderProblemResponse("VALIDATION_FIELD", request, "Invalid JSON request body");
+  }
+
+  const { token, materialId, requestedBytes, range } = body ?? {};
+  if (!token || typeof token !== 'string') {
+    return renderProblemResponse("VALIDATION_FIELD", request, "Missing signed download token");
+  }
+
+  let requestedRangeStart;
+  let requestedRangeEnd;
+  if (range !== undefined && range !== null && range !== '') {
+    const parsed = parseByteRangeParam(range);
+    if (!parsed.ok) {
+      return renderProblemResponse("VALIDATION_FIELD", request, parsed.message);
+    }
+    requestedRangeStart = parsed.byteRangeStart;
+    requestedRangeEnd = parsed.byteRangeEnd;
+  }
+
+  const verification = verifyCapabilityToken(token, {
+    buyerAddress: userAddress,
+    materialId: materialId || undefined,
+    requestedBytes,
+    requestedRangeStart,
+    requestedRangeEnd,
+  });
+
+  if (!verification.valid) {
+    const status =
+      verification.reason === 'expired'
+        ? 410
+        : verification.reason === 'requested_bytes_exceed_limit' ||
+            verification.reason === 'requested_range_out_of_bounds' ||
+            verification.reason === 'byte_range_exceeds_max'
+          ? 416
+          : 403;
+    return NextResponse.json(
+      {
+        ok: false,
+        authorized: false,
+        error: verification.reason === 'expired'
+          ? 'Download authorization expired'
+          : status === 416
+            ? 'Requested byte range or size exceeds authorized limit'
+            : 'Download authorization rejected',
+      },
+      { status }
+    );
+  }
+
+  return NextResponse.json(
+    {
+      ok: true,
+      authorized: true,
+      materialId: verification.payload.material,
+      capabilityId: verification.payload.jti,
+      maxBytes: verification.payload.maxBytes ?? verification.payload.byteRangeQuota,
+      expiresAt: new Date(verification.payload.exp).toISOString(),
+    },
+    {
+      headers: {
+        'Cache-Control': 'private, no-store',
+      },
+    }
+  );
+}
+
+export const GET = withTelemetryRoute(
+  'material.download',
+  ACTOR_TYPES.USER,
+  (request, context) =>
+    withApiErrorHandling(
+      request,
+      { route: "material-download" },
+      () => handleGet(request, context)
+    )
+);
+
+export const POST = withTelemetryRoute(
+  'material.download.verify',
+  ACTOR_TYPES.USER,
+  (request, context) =>
+    withApiErrorHandling(
+      request,
+      { route: "material-download-verify" },
+      () => handlePost(request, context)
+    )
+);
