@@ -130,6 +130,21 @@ function mapDependencyStatus(status, critical) {
   }
 }
 
+/**
+ * Public reason codes for a component's status. A fixed vocabulary, so no
+ * internal text, host, ledger number or latency can reach users through it.
+ */
+function reasonFor(raw, effective, escalatedByOperator) {
+  if (effective === USER_STATUS.OPERATIONAL) return null;
+  if (escalatedByOperator) return 'operator_notice';
+  if (!raw) return 'unknown';
+  if (raw.failoverActive) return 'running_on_backup';
+  if (raw.ledgerLagSeconds != null) return 'network_syncing';
+  if (raw.status === DEPENDENCY_STATUS.UNAVAILABLE) return 'unreachable';
+  if (raw.status === DEPENDENCY_STATUS.MISCONFIGURED) return 'service_issue';
+  return 'slow';
+}
+
 function worst(statuses) {
   return statuses.reduce((acc, status) => (
     (STATUS_RANK[status] ?? 0) > (STATUS_RANK[acc] ?? 0) ? status : acc
@@ -177,7 +192,11 @@ export function buildUserFacingStatus({
     ? dependencyReport.dependencies
     : {};
 
+  const reportedAt = Date.parse(dependencyReport?.timestamp);
+  const checkedAt = Number.isNaN(reportedAt) ? observedAt : new Date(reportedAt).toISOString();
+
   const features = [];
+  const components = [];
   const allStatuses = [];
   let retryAfterSeconds = 0;
 
@@ -197,6 +216,19 @@ export function buildUserFacingStatus({
     if (effective !== USER_STATUS.OPERATIONAL && view.retryAfterSeconds > retryAfterSeconds) {
       retryAfterSeconds = view.retryAfterSeconds;
     }
+
+    components.push({
+      id: view.id,
+      label: view.label,
+      status: effective,
+      message: sanitizeText(userMessage),
+      reason: reasonFor(raw, effective, effective !== observed),
+      observed: raw !== null,
+      features: [...view.features],
+      fallback: effective === USER_STATUS.OPERATIONAL ? null : sanitizeText(view.fallback),
+      retryAfterSeconds: effective === USER_STATUS.OPERATIONAL ? 0 : view.retryAfterSeconds,
+      checkedAt,
+    });
 
     for (const feature of view.features) {
       features.push({
@@ -226,6 +258,7 @@ export function buildUserFacingStatus({
     banner: BANNERS[overall] ? sanitizeText(BANNERS[overall]) : null,
     affectedAreas,
     features,
+    components,
     retryAfterSeconds: overall === USER_STATUS.OPERATIONAL || overall === USER_STATUS.MAINTENANCE ? 0 : retryAfterSeconds,
     canRetry: overall !== USER_STATUS.MAINTENANCE && overall !== USER_STATUS.UNAVAILABLE,
     updatedAt: observedAt,

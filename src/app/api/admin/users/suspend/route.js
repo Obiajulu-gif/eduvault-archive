@@ -19,6 +19,15 @@ import { enqueueMaterialSearchProjection } from '@/lib/backend/materialSearchPro
 import { notify } from '@/lib/notifications/notifications'
 import { computePermissionDiff, isBroadChange } from '@/lib/auth/permissionDiff'
 import { revokeUserSessions, SECURITY_EVENT_TYPES } from '@/lib/auth/sessionRevocation'
+import { invalidateCatalogCache } from '@/lib/cache/redis'
+import {
+  PERMISSION_CHANGE,
+  catalogCacheTarget,
+  permissionInvalidator,
+  subjectIdsOf,
+} from '@/lib/cache/permissionInvalidation'
+
+permissionInvalidator.register(catalogCacheTarget(invalidateCatalogCache))
 
 async function getAdminUser(request) {
   const cookieHeader = request.headers.get('cookie') || ''
@@ -164,6 +173,17 @@ const { userId, action, reason, confirmBroad, preview, expectedPermissionsHash, 
         actor: admin.sub,
       })
     }
+
+    // Failures are queued for retry; the committed status change is not undone.
+    await permissionInvalidator
+      .invalidate(
+        {
+          type: isSuspending ? PERMISSION_CHANGE.ACCOUNT_SUSPENDED : PERMISSION_CHANGE.ACCOUNT_REACTIVATED,
+          subjectIds: subjectIdsOf(targetUser),
+        },
+        { actor: { id: admin.sub, role: 'admin' } },
+      )
+      .catch((error) => console.error('permission cache invalidation failed:', error.code || error.message))
 
     // Hide (or restore) the creator's listings. Denormalised onto each material
     // so public discovery stays one indexed query instead of a per-result

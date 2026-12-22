@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { checkAllDependencies } from '@/lib/health/dependencyChecker';
+import { createCachedReportProvider } from '@/lib/status/cachedReportProvider';
 import {
   USER_STATUS,
   assertSafeForUsers,
@@ -8,6 +9,10 @@ import {
 
 export const dynamic = 'force-dynamic';
 export const runtime = 'nodejs';
+
+// Module-scoped: concurrent public requests share one probe, and a brief probe
+// failure serves the last report (flagged stale) instead of an outage banner.
+const getReport = createCachedReportProvider(() => checkAllDependencies({ env: process.env }));
 
 /**
  * GET /api/status/dependencies
@@ -21,8 +26,9 @@ export const runtime = 'nodejs';
 export async function GET() {
   let payload;
   try {
-    const report = await checkAllDependencies({ env: process.env });
+    const { report, stale } = await getReport();
     payload = buildUserFacingStatus({ dependencyReport: report });
+    if (stale) payload.stale = true;
   } catch {
     // A failing health probe is a degraded signal, not an error to echo.
     payload = buildUserFacingStatus({ dependencyReport: null });
@@ -42,6 +48,7 @@ export async function GET() {
     headers: {
       'Cache-Control': 'public, s-maxage=30, stale-while-revalidate=60',
       'X-EduVault-User-Status': payload.status,
+      ...(payload.stale ? { 'X-EduVault-Status-Stale': 'true' } : {}),
     },
   });
 }
