@@ -71,6 +71,8 @@ export const CONFIG_CONTRACT = Object.freeze([
   { name: 'CRON_SECRET', kind: 'secret', requiredIn: [] },
   { name: 'DOWNLOAD_CAPABILITY_SECRET', kind: 'secret', requiredIn: [] },
   { name: 'CONTENT_MANIFEST_SECRET', kind: 'secret', requiredIn: [] },
+  // #1286: signs idempotency receipts; falls back to JWT_SECRET when unset.
+  { name: 'IDEMPOTENCY_RECEIPT_SECRET', kind: 'secret', requiredIn: [] },
   // unsubscribeToken.js falls back to a hard-coded default when unset, which
   // would let anyone forge unsubscribe links in production.
   { name: 'UNSUBSCRIBE_TOKEN_SECRET', kind: 'secret', requiredIn: ['production'] },
@@ -89,6 +91,7 @@ const DISTINCT_SECRETS = Object.freeze([
   'JWT_SECRET',
   'DOWNLOAD_CAPABILITY_SECRET',
   'CONTENT_MANIFEST_SECRET',
+  'IDEMPOTENCY_RECEIPT_SECRET',
   'UNSUBSCRIBE_TOKEN_SECRET',
   'ANALYTICS_HASH_SECRET',
   'LOG_HASH_SECRET',

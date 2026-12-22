@@ -2,6 +2,7 @@ import { Horizon } from '@stellar/stellar-sdk';
 import { HORIZON_URL, isMainnet } from '@/lib/config/chain';
 import logger from '@/lib/logger';
 import { getSandboxTransactionStatus, getSandboxTrustline, isSandboxMode } from '@/lib/sandbox/adapters';
+import { classifyThirdPartyFailure } from '@/lib/resilience/retryClassification';
 
 // Primary URL from config; fallback list ordered by preference.
 const PRIMARY_URL = HORIZON_URL;
@@ -34,13 +35,23 @@ function buildServer(url) {
   return new Horizon.Server(url, { allowHttp: url.startsWith('http://') });
 }
 
-function isTransientError(error) {
-  const status = error?.response?.status ?? error?.status;
-  if (status === 429 || status === 503 || status === 502 || status === 504) return true;
-  const code = error?.code || '';
-  if (code === 'ECONNRESET' || code === 'ECONNREFUSED' || code === 'ETIMEDOUT') return true;
-  const message = String(error?.message || '').toLowerCase();
-  return message.includes('timeout') || message.includes('network') || message.includes('socket');
+/**
+ * Whether to fail over to the next Horizon node (Issue #1280).
+ *
+ * Delegates to the shared third-party retry classifier. Every call routed
+ * through `withFailover` is idempotent from Horizon's point of view: reads,
+ * and resubmission of the *same* signed envelope (same hash + sequence
+ * number, so Stellar applies it at most once). A definitive rejection such as
+ * `tx_bad_seq` is retryable only after rebuilding the envelope, which another
+ * node cannot do for us, so it is surfaced to the caller instead.
+ */
+export function isTransientError(error) {
+  const classification = classifyThirdPartyFailure(error, {
+    provider: 'horizon',
+    operation: 'withFailover',
+    idempotent: true,
+  });
+  return classification.retryable && classification.reason !== 'definitive_rejection_rebuild';
 }
 
 async function withTimeout(promise, ms, label) {

@@ -566,6 +566,51 @@ export const ERROR_CODES = {
   },
 
   // =========================================================================
+  // Third-party / upstream dependencies (502) — Issue #1280
+  //
+  // Produced by src/lib/resilience/retryClassification.js when a provider
+  // failure cannot be mapped onto an existing family code (storage,
+  // blockchain, generic availability).
+  // =========================================================================
+
+  UPSTREAM_OUTCOME_UNKNOWN: {
+    code: "UPSTREAM_OUTCOME_UNKNOWN",
+    status: 502,
+    retryable: false,
+    userMessage: "We could not confirm whether your request was completed.",
+    recovery: "Do not resubmit. Check your history in a few minutes or contact support with the reference code.",
+    remediationHints: [
+      "A non-idempotent call to a third-party provider timed out or lost its connection after the request was sent.",
+      "Reconcile against the provider (e.g. look up the transaction hash) before any retry — retrying blindly risks a duplicate side effect.",
+      "Once reconciled, an operator resolves the idempotency receipt via resolveOutcomeUnknownReceipt (docs/retry-classification-and-idempotency-receipts.md).",
+    ],
+  },
+  UPSTREAM_CREDENTIALS_REJECTED: {
+    code: "UPSTREAM_CREDENTIALS_REJECTED",
+    status: 502,
+    retryable: false,
+    userMessage: "A partner service is temporarily unavailable.",
+    recovery: "Try again later. If the problem persists, contact support with the reference code.",
+    remediationHints: [
+      "The provider returned 401/403/407 for EduVault's own credentials — retrying will not help.",
+      "Check the provider API key / JWT (e.g. PINATA_JWT, SMTP credentials) for expiry, rotation or revoked scope.",
+      "This is an operator problem, never the end user's: do not surface it as AUTH_FORBIDDEN.",
+    ],
+  },
+  UPSTREAM_REQUEST_REJECTED: {
+    code: "UPSTREAM_REQUEST_REJECTED",
+    status: 502,
+    retryable: false,
+    userMessage: "A partner service could not process this request.",
+    recovery: "Review the request and try again. Contact support with the reference code if the problem persists.",
+    remediationHints: [
+      "The provider returned a definitive 4xx (400/404/409/410/413/422) — the same request will fail again.",
+      "Inspect the provider response body in server logs for the validation message.",
+      "Fix the request shape or provider-side state before replaying.",
+    ],
+  },
+
+  // =========================================================================
   // Data export / privacy (202 / 404 / 503)
   // =========================================================================
 
