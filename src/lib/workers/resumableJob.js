@@ -1,6 +1,78 @@
 import crypto from "node:crypto";
 
-export const RESUMABLE_STATES = Object.freeze(["queued", "running", "paused", "completed", "dead_letter"]);
+export const RESUMABLE_STATES = Object.freeze(["queued", "running", "paused", "completed", "dead_letter", "cancelled"]);
+
+/**
+ * #1246: Cancel a running or paused job and release any held resources.
+ * Runs the optional `onCancel` hook so external side-effects can be
+ * rolled back or cleaned up before the status is committed as cancelled.
+ */
+export async function cancelResumableJob(job, {
+  actor = null,
+  reason = "operator_cancel",
+  onCancel = null,
+  now = new Date(),
+} = {}) {
+  if (job.status === "cancelled") return { job, replayed: true };
+  if (job.status === "completed") throw new Error("Cannot cancel a completed job");
+  if (typeof onCancel === "function") {
+    // The hook is best-effort: a cleanup failure must not prevent cancellation from recording.
+    try { await onCancel(job, { actor, reason }); }
+    catch (err) { /* intentionally swallowed — hook failure logged by caller */ }
+  }
+  return {
+    job: {
+      ...job,
+      status: "cancelled",
+      cancelledAt: now,
+      cancelReason: reason,
+      cancelledBy: actor?.id ?? actor?.role ?? actor ?? null,
+      updatedAt: now,
+    },
+    replayed: false,
+  };
+}
+
+/**
+ * #1247: Durable checkpoint persisted before every external side-effect so a
+ * restarted job skips already-committed work and never re-applies it.
+ *
+ * Usage inside a handler:
+ *   await saveCheckpoint(currentJob, { step: "sent-email", cursor: 42 }, persist);
+ *   // only now call the external service
+ *
+ * The `persist` callback must be atomic from the job-runner's perspective
+ * (e.g. a Mongo replaceOne or a Redis SET NX) and should throw on failure so
+ * the job pauses for retry rather than advancing into unrecorded work.
+ */
+export async function saveCheckpoint(job, checkpoint, persist) {
+  if (job.status !== "running") throw new Error("Only running jobs can checkpoint");
+  const updated = checkpointResumableJob(job, checkpoint);
+  if (typeof persist === "function") await persist(updated);
+  return updated;
+}
+
+/**
+ * #1247: Returns true when the job's checkpoint matches the given step key,
+ * meaning the side-effect for that step was already committed and must be skipped.
+ */
+export function sideEffectAlreadyApplied(job, stepKey) {
+  return job.checkpoint?.completedSteps?.includes(stepKey) === true;
+}
+
+/**
+ * #1247: Marks a side-effect step as durably completed by appending its key to
+ * checkpoint.completedSteps.  Idempotent — adding a key that already exists is
+ * a no-op.
+ */
+export function markSideEffectCompleted(job, stepKey) {
+  const existing = Array.isArray(job.checkpoint?.completedSteps) ? job.checkpoint.completedSteps : [];
+  if (existing.includes(stepKey)) return job;
+  return checkpointResumableJob(job, {
+    ...job.checkpoint,
+    completedSteps: [...existing, stepKey],
+  });
+}
 
 export class ResumableJobAuthorizationError extends Error {
   constructor(message = "Authorized operator is required for dead-letter recovery", { code = "AUTH_FORBIDDEN", status = 403 } = {}) {

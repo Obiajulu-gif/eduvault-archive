@@ -471,3 +471,70 @@ export async function runProjectionReconciliation({
   report.message = `Reconciliation executed. ${report.repairedCount} projections repaired with ${report.errorsCount} errors.`;
   return report;
 }
+
+// ─── #1248 Versioned event replay for projections ────────────────────────────
+
+export const PROJECTION_VERSION_COLLECTION = "projection_versions";
+export const DEFAULT_REPLAY_BATCH = 500;
+
+/**
+ * Record the current schema-version watermark for a named projection.
+ * Written at the start of every full replay so a concurrent reader can detect
+ * an in-progress migration and defer to the previous version.
+ */
+export async function setProjectionVersion(db, { projectionName, version, actor, now = new Date() }) {
+  if (!projectionName || typeof version !== "number") {
+    throw new AppError("VALIDATION_FIELD", { message: "projectionName and numeric version are required" });
+  }
+  await db.collection(PROJECTION_VERSION_COLLECTION).updateOne(
+    { _id: projectionName },
+    { $set: { version, updatedAt: now, updatedBy: actor?.id ?? actor ?? "system" } },
+    { upsert: true },
+  );
+  return { projectionName, version };
+}
+
+export async function getProjectionVersion(db, projectionName) {
+  const doc = await db.collection(PROJECTION_VERSION_COLLECTION).findOne({ _id: projectionName });
+  return doc ? doc.version : null;
+}
+
+/**
+ * Replay events from `sourceCollection` into `targetCollection` using a
+ * cursor-based batch loop.  On each batch the caller-supplied `applyBatch`
+ * function receives the rows and applies the projection logic.
+ *
+ * Failure path: if `applyBatch` throws, the cursor position is preserved in
+ * `checkpoint` and returned so the caller can resume without replaying already-
+ * committed batches (pairs with resumableJob checkpointing from #1247).
+ *
+ * Authorization: `actor` must hold an authorized role or the custom
+ * `authorize` callback must return true.
+ */
+export async function replayProjection(db, {
+  projectionName, targetVersion, actor, authorize, applyBatch,
+  sourceCollection, batchSize = DEFAULT_REPLAY_BATCH,
+  checkpoint = null, now = new Date(),
+} = {}) {
+  authorizeProjectionReconciliation({ actor, scope: `replay:${projectionName}`, authorize });
+  const currentVersion = await getProjectionVersion(db, projectionName);
+  const col = db.collection(sourceCollection);
+  let cursor = checkpoint?.cursor ?? null;
+  let totalApplied = 0;
+  while (true) {
+    const filter = cursor ? { _id: { $gt: cursor } } : {};
+    const rows = await col.find(filter).sort({ _id: 1 }).limit(batchSize).toArray();
+    if (rows.length === 0) break;
+    try {
+      await applyBatch(rows, { projectionName, targetVersion, currentVersion });
+    } catch (err) {
+      cursor = rows[rows.length - 1]._id;
+      return { done: false, totalApplied, checkpoint: { cursor }, error: err.message };
+    }
+    totalApplied += rows.length;
+    cursor = rows[rows.length - 1]._id;
+    if (rows.length < batchSize) break;
+  }
+  await setProjectionVersion(db, { projectionName, version: targetVersion, actor, now });
+  return { done: true, totalApplied, checkpoint: null };
+}

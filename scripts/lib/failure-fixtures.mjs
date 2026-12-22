@@ -80,6 +80,14 @@ const material = {
  */
 
 /** @type {ReadonlyArray<FailureFixture>} */
+// #1257: additional rare-failure fixture IDs for new scenario generators
+const EXT_IDS = Object.freeze({
+  transferStuckAccepting: fixtureId(50),
+  transferExpiredNoCleanup: fixtureId(51),
+  sessionNotRevoked: fixtureId(52),
+  pendingExecutionStale: fixtureId(53),
+});
+
 export const FAILURE_FIXTURES = Object.freeze([
   {
     id: "stale-pending-purchase-paid-onchain",
@@ -247,6 +255,67 @@ export const FAILURE_FIXTURES = Object.freeze([
       ],
       expected: "The event is `resolved` (applied) or `quarantined`; `stale_dead_letter_events` no longer reports it.",
     },
+  },
+
+  // ── #1257 rare-failure scenario: ownership transfer stuck in `accepting` ──
+  {
+    id: "transfer-stuck-accepting",
+    description: "Ownership transfer stuck in `accepting` after the worker died mid-swap",
+    documents: {
+      ownership_transfers: [
+        {
+          _id: "fa11ed-transfer-stuck-01",
+          materialId: EXT_IDS.transferStuckAccepting,
+          fromAddress: account("FROMOWNER"),
+          toAddress: account("TOOWNER"),
+          state: "accepting",
+          leaseExpiresAt: daysAgo(1),
+          createdAt: daysAgo(2),
+          expiresAt: new Date(FIXTURE_NOW.getTime() + 48 * 60 * 60 * 1000),
+          history: [{ action: "initiated", actor: account("FROMOWNER"), at: daysAgo(2) }, { action: "accepting", actor: account("TOOWNER"), at: daysAgo(1) }],
+        },
+      ],
+    },
+    integrityViolations: ["transfer_stuck_accepting"],
+    repair: { type: "manual", description: "Call recoverStuckTransfers() to settle from the material's current owner field." },
+  },
+  // ── #1257 rare-failure scenario: stale pending recurring-support execution ─
+  {
+    id: "pending-execution-stale",
+    description: "RecurringSupportExecution stuck in `pending` beyond one weekly cycle",
+    documents: {
+      recurring_support_executions: [
+        {
+          _id: EXT_IDS.pendingExecutionStale,
+          recurringSupportId: "fa11ed-rsup-0001",
+          status: "pending",
+          createdAt: daysAgo(10),
+          updatedAt: daysAgo(10),
+        },
+      ],
+    },
+    integrityViolations: ["stale_pending_execution"],
+    repair: { type: "script", description: "Run the drip-scheduler expiry pass: processDueRecurringSupports() marks rows older than PENDING_EXPIRY_MS as `abandoned`." },
+  },
+  // ── #1257 rare-failure scenario: session not revoked after security event ──
+  {
+    id: "session-not-revoked-on-security-event",
+    description: "User sessionVersion not bumped after a role-change event was recorded",
+    documents: {
+      users: [profile(EXT_IDS.sessionNotRevoked, "uuid-revoke-01", account("USERROLE"), daysAgo(30))],
+      session_revocations: [
+        {
+          _id: "fa11ed-revoc-0001",
+          userId: String(EXT_IDS.sessionNotRevoked),
+          eventType: "role_changed",
+          revokedBy: "system",
+          reason: "role_changed",
+          revokedAt: daysAgo(1),
+        },
+      ],
+    },
+    integrityViolations: ["session_version_not_bumped"],
+    repair: { type: "script", description: "Call invalidateSessionsOnSecurityEvent() with the same userId to bump sessionVersion and set tokensValidAfter." },
   },
 ]);
 

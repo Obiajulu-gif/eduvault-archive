@@ -8,6 +8,21 @@ async function getRedis() {
 }
 
 const inMemoryBuckets = new Map();
+const telemetry = new Map();
+
+function recordTelemetry(bucketKey, allowed, now) {
+  const current = telemetry.get(bucketKey) || { allowed: 0, blocked: 0, lastBlockedAt: null };
+  current[allowed ? 'allowed' : 'blocked'] += 1;
+  if (!allowed) current.lastBlockedAt = now;
+  telemetry.set(bucketKey, current);
+}
+
+export function getRateLimitTelemetry(key) {
+  const value = telemetry.get(String(key || 'anonymous')) || { allowed: 0, blocked: 0, lastBlockedAt: null };
+  return { ...value, abuseThreshold: Number(process.env.RATE_LIMIT_ABUSE_THRESHOLD || 10), abusive: value.blocked >= Number(process.env.RATE_LIMIT_ABUSE_THRESHOLD || 10) };
+}
+
+export function resetRateLimitTelemetry() { telemetry.clear(); }
 
 /**
  * In-memory sliding window rate limiter fallback.
@@ -21,6 +36,7 @@ function inMemorySlidingWindow(bucketKey, limit, windowMs, now) {
     timestamps.push(now);
     inMemoryBuckets.set(bucketKey, timestamps);
     const resetAt = timestamps[0] + windowMs;
+    recordTelemetry(bucketKey, true, now);
     return {
       allowed: true,
       remaining: limit - timestamps.length,
@@ -30,6 +46,7 @@ function inMemorySlidingWindow(bucketKey, limit, windowMs, now) {
   }
 
   const resetAt = timestamps[0] + windowMs;
+  recordTelemetry(bucketKey, false, now);
   return {
     allowed: false,
     remaining: 0,
@@ -108,6 +125,7 @@ export async function slidingWindowRateLimit(key, { limit = 60, windowMs = 60_00
         const resetAt = Number(result[2]);
         const retryAfter = allowed ? 0 : Math.max(1, Math.ceil((resetAt - now) / 1000));
 
+        recordTelemetry(bucketKey, allowed, now);
         return { allowed, remaining, resetAt, retryAfter };
       }
     } catch (err) {

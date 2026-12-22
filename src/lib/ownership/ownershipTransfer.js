@@ -508,3 +508,33 @@ export async function listMaterialTransferHistory(db, { materialId, actorAddress
   );
 }
 
+// ─── #1258 Batch expiry of overdue pending transfers ────────────────────────
+
+/**
+ * Expire all PENDING transfers whose expiresAt has passed.
+ * Safe to call repeatedly (idempotent); each update is conditional on the
+ * transfer still being PENDING, so concurrent callers converge correctly.
+ *
+ * Returns { expired: number, errors: Error[] }
+ */
+export async function expireOverdueTransfers(db, { batchSize = 200, now = new Date() } = {}) {
+  let expired = 0;
+  const errors = [];
+  let cursor;
+  do {
+    const batch = await transfers(db)
+      .find({ state: TransferState.PENDING, expiresAt: { $lte: now }, ...( cursor ? { _id: { $gt: cursor } } : {} ) })
+      .sort({ _id: 1 })
+      .limit(batchSize)
+      .toArray();
+    if (batch.length === 0) break;
+    for (const t of batch) {
+      try {
+        await transition(db, t._id, [TransferState.PENDING], { state: TransferState.EXPIRED, expiredAt: now }, historyEntry("expired", "system", now));
+        expired++;
+      } catch (e) { errors.push(e); }
+    }
+    cursor = batch.length === batchSize ? batch[batch.length - 1]._id : null;
+  } while (cursor);
+  return { expired, errors };
+}

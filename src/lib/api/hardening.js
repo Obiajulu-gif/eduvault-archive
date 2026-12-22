@@ -1,6 +1,7 @@
 import { auditLog } from "./audit";
 import { slidingWindowRateLimit } from "./rateLimit";
 import { clientKey } from "./clientKey.mjs";
+import { downloadBurstController, extractClientIp } from "@/lib/downloads/downloadBurstTelemetry";
 import { ValidationError } from "./validation";
 import { captureException } from "@/lib/sentry";
 import { AppError, isAppError } from "@/lib/errors/AppError.js";
@@ -36,6 +37,23 @@ export async function withApiHardening(request, options, handler) {
 
   if (!rateLimit.allowed) {
     auditLog({ event: "rate_limit_blocked", route, method, status: 429 });
+
+    // Download routes additionally report the block to the burst telemetry
+    // layer (#1214): a plain 429 here used to be a single audit line with no
+    // subject, no repeat count and nothing an operator could alert on.
+    if (options.burstScope === "download") {
+      try {
+        downloadBurstController.recordRateLimitBlock({
+          actor: clientKey(request),
+          ip: extractClientIp(request.headers),
+          route,
+          method,
+        });
+      } catch (err) {
+        console.error("[hardening] download burst telemetry failed:", err);
+      }
+    }
+
     return renderErrorResponse(new AppError("RATE_LIMITED"), {
       request,
       retryAfter: rateLimit.retryAfter,

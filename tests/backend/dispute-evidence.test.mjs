@@ -110,6 +110,20 @@ describe('Refund Dispute Evidence Bundle & Workflow (#709)', () => {
     assert.ok(res.errors.includes('missing_entitlement_state'));
   });
 
+  it('rejects an unauthorized actor before writing evidence', async () => {
+    const res = await openDispute({
+      db,
+      purchaseId: 'purch_unauthorized',
+      buyerAddress: 'GBUYER1',
+      reason: 'Access issue',
+      evidenceBundle: VALID_BUNDLE,
+      actor: 'GATTACKER',
+      authorizeActor: async () => false,
+    });
+    assert.equal(res.success, false);
+    assert.equal(res.reason, 'unauthorized_actor');
+  });
+
   it('opens a dispute when complete evidence bundle is provided', async () => {
     const res = await openDispute({
       db,
