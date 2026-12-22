@@ -60,6 +60,81 @@ export const PRIVILEGED_ACTION_PREFIXES = Object.freeze([
   'payout.',
   'config.',
 ]);
+/**
+ * #1250: Issue a signed receipt for every admin/privileged action if keys
+ * are configured. If signing keys are absent the entry is still written to
+ * the ledger so the action is recorded; a receipt can be back-issued later.
+ *
+ * Returns { receipt, replayed } or throws SERVICE_UNAVAILABLE when keys are
+ * missing and the caller requires a receipt.
+ */
+export async function issueAdminChangeReceipt(db, {
+  operationId, action, actor, target, payload = {}, recordHash = null,
+  now = new Date(), requireReceipt = false,
+} = {}) {
+  if (!operationId || !action || !actor) {
+    throw new AppError("VALIDATION_FIELD", { message: "operationId, action and actor are required" });
+  }
+  // idempotent: return the first stored receipt for this operation
+  const col = db.collection(AUDIT_RECEIPTS_COLLECTION);
+  const existing = await col.findOne({ operationId });
+  if (existing) return { receipt: existing, replayed: true };
+
+  let keyId, keyBytes;
+  try {
+    ({ keyId, keyBytes } = loadActiveKey());
+  } catch {
+    if (requireReceipt) throw new AppError("SERVICE_UNAVAILABLE", { message: "Audit receipt signing keys not configured" });
+    return { receipt: null, replayed: false };
+  }
+
+  const hash = recordHash ?? crypto.createHash("sha256").update(JSON.stringify({ operationId, action, actor, target })).digest("hex");
+  const body = { version: AUDIT_RECEIPT_VERSION, algorithm: AUDIT_RECEIPT_ALGORITHM, operationId, action, actor, target, recordHash: hash, payload, issuedAt: now.toISOString() };
+  const signature = crypto.createHmac("sha256", keyBytes).update(canonicalize(body)).digest("base64url");
+  const receipt = { ...body, signature, keyId };
+  try { await col.insertOne({ ...receipt, _id: operationId, createdAt: now }); }
+  catch (e) {
+    if (e?.code === 11000) { return { receipt: await col.findOne({ operationId }), replayed: true }; }
+    throw e;
+  }
+  return { receipt, replayed: false };
+}
+
+/** Load the active signing key from AUDIT_RECEIPT_KEYS env.  Throws if absent. */
+function loadActiveKey() {
+  const keysRaw = process.env.AUDIT_RECEIPT_KEYS || "";
+  const activeKid = process.env.AUDIT_RECEIPT_ACTIVE_KEY_ID;
+  for (const entry of keysRaw.split(",")) {
+    const [kid, b64] = entry.trim().split(":");
+    if (!kid || !b64) continue;
+    if (!activeKid || kid === activeKid) {
+      const keyBytes = Buffer.from(b64, "base64");
+      if (keyBytes.length < MIN_KEY_BYTES) continue;
+      return { keyId: kid, keyBytes };
+    }
+  }
+  throw new Error("No valid active signing key found");
+}
+
+/** Verify a receipt returned by issueAdminChangeReceipt. Returns true/false. */
+export function verifyAdminChangeReceipt(receipt) {
+  if (!receipt?.signature || !receipt?.keyId) return false;
+  const keysRaw = process.env.AUDIT_RECEIPT_KEYS || "";
+  const revokedKids = new Set((process.env.AUDIT_RECEIPT_REVOKED_KEY_IDS || "").split(",").map(k => k.trim()).filter(Boolean));
+  if (revokedKids.has(receipt.keyId)) return false;
+  for (const entry of keysRaw.split(",")) {
+    const [kid, b64] = entry.trim().split(":");
+    if (kid !== receipt.keyId || !b64) continue;
+    const keyBytes = Buffer.from(b64, "base64");
+    const { signature, ...body } = receipt;
+    const expected = crypto.createHmac("sha256", keyBytes).update(canonicalize(body)).digest("base64url");
+    try {
+      return crypto.timingSafeEqual(Buffer.from(expected), Buffer.from(signature));
+    } catch { return false; }
+  }
+  return false;
+}
+
 
 export function isPrivilegedAction(action) {
   return typeof action === 'string' && PRIVILEGED_ACTION_PREFIXES.some((prefix) => action.startsWith(prefix));

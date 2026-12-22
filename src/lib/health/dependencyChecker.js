@@ -692,3 +692,35 @@ export function formatMaintainerReport(report) {
   lines.push('======================================================\n');
   return lines.join('\n');
 }
+
+// ─── #1251 Dependency-aware public health status ─────────────────────────────
+
+/**
+ * Runs all registered health checks and returns a sanitised status object
+ * safe to expose at a public /health endpoint.
+ *
+ * Rules:
+ *  - Any UNAVAILABLE critical dependency → overall "unavailable"
+ *  - Any DEGRADED dependency           → overall "degraded"
+ *  - Credentials/secrets are stripped via the imported sanitizeErrorMessage
+ *  - Stack traces are never included
+ */
+export async function getPublicHealthStatus(checks, { now = new Date(), timeout = 5000 } = {}) {
+  const results = [];
+  for (const [name, check] of Object.entries(checks)) {
+    const start = Date.now();
+    try {
+      const race = await Promise.race([
+        check(),
+        new Promise((_, rej) => setTimeout(() => rej(Object.assign(new Error("timeout"), { code: "HEALTH_TIMEOUT" })), timeout)),
+      ]);
+      results.push({ name, status: race.status ?? DEPENDENCY_STATUS.HEALTHY, latencyMs: Date.now() - start, hint: race.hint ?? null });
+    } catch (err) {
+      results.push({ name, status: DEPENDENCY_STATUS.UNAVAILABLE, latencyMs: Date.now() - start, hint: sanitizeErrorMessage(err.message ?? "unavailable") });
+    }
+  }
+  const anyUnavailable = results.some(r => r.status === DEPENDENCY_STATUS.UNAVAILABLE);
+  const anyDegraded = results.some(r => r.status === DEPENDENCY_STATUS.DEGRADED);
+  const overall = anyUnavailable ? "unavailable" : anyDegraded ? "degraded" : "healthy";
+  return { status: overall, checkedAt: now.toISOString(), dependencies: results };
+}
