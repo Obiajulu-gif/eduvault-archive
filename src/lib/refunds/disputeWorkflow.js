@@ -112,9 +112,13 @@ export async function openDispute({
   description = '',
   evidenceBundle,
   actor,
+  authorizeActor,
 }) {
   if (!purchaseId || !buyerAddress || !reason) {
     return { success: false, reason: 'missing_required_fields' };
+  }
+  if (typeof authorizeActor === 'function' && !(await authorizeActor({ actor: actor || buyerAddress, buyerAddress, purchaseId }))) {
+    return { success: false, reason: 'unauthorized_actor' };
   }
 
   const disputesCol = db.collection('disputes');

@@ -100,9 +100,12 @@ function TicketForm({ onSuccess }) {
   return (
     <form onSubmit={handleSubmit} className="space-y-4">
       {error && (
-        <div className="flex items-start gap-2 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
+        <div role="alert" aria-live="assertive" className="flex items-start gap-2 p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">
           <FaExclamationCircle className="flex-shrink-0 mt-0.5" />
-          {error}
+          <span>{error}</span>
+          <button type="button" onClick={() => document.querySelector('form')?.requestSubmit()} className="ml-auto underline font-semibold">
+            Retry
+          </button>
         </div>
       )}
 
@@ -122,6 +125,7 @@ function TicketForm({ onSuccess }) {
           <span className="mb-1.5 block text-sm font-medium text-slate-700">Email Address</span>
           <input
             type="email"
+            aria-invalid={Boolean(error)}
             required
             value={form.email}
             onChange={(e) => setForm({ ...form, email: e.target.value })}
