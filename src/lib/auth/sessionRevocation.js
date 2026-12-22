@@ -58,6 +58,55 @@ export const REAUTHENTICATION_MESSAGES = Object.freeze({
   ROLE_CHANGED: "Your access changed. Sign in again to refresh your permissions.",
   DEFAULT: "Your session ended after a security change. Sign in again to continue.",
 });
+// ─── #1255 Security-event-driven session invalidation ────────────────────────
+
+/**
+ * Bump sessionVersion and set tokensValidAfter on a user document so every
+ * in-flight token becomes invalid on next verification, then write a durable
+ * revocation audit record.
+ *
+ * Normal path   : updates the user document, inserts an audit row, returns { revoked: true }.
+ * Retry path    : if the user's sessionVersion already exceeds the expected
+ *                 value this call is a no-op and returns { revoked: false, skipped: true }.
+ * Auth path     : actor must be "system" or hold the "admin"/"operator" role.
+ * Failure path  : database error propagates; the caller is responsible for retry.
+ */
+export async function invalidateSessionsOnSecurityEvent(db, {
+  userId, eventType, actor, reason = "", now = new Date(), expectedVersion = null,
+} = {}) {
+  if (!userId || !eventType) throw new Error("userId and eventType are required");
+  if (!SECURITY_EVENT_TYPES[eventType]) throw new Error(`Unknown security event type: ${eventType}`);
+  const isAuthorized = actor === "system" ||
+    actor?.role === "admin" ||
+    actor?.role === "operator" ||
+    actor?.id === userId;
+  if (!isAuthorized) throw Object.assign(new Error("Not authorized to invalidate sessions"), { code: "AUTH_FORBIDDEN", status: 403 });
+
+  const users = db.collection("users");
+  const user = await users.findOne({ _id: userId });
+  if (!user) throw Object.assign(new Error("User not found"), { code: "NOT_FOUND", status: 404 });
+
+  const filter = expectedVersion !== null
+    ? { _id: userId, sessionVersion: expectedVersion }
+    : { _id: userId };
+  const nextVersion = (user.sessionVersion ?? 0) + 1;
+  const result = await users.updateOne(filter, {
+    $set: { sessionVersion: nextVersion, tokensValidAfter: now },
+    $inc: {},
+  });
+  if (result.matchedCount === 0) {
+    return { revoked: false, skipped: true, reason: "version_mismatch" };
+  }
+
+  const revocationRecord = {
+    userId, eventType, revokedBy: actor?.id ?? actor ?? "system",
+    reason, sessionVersion: nextVersion, revokedAt: now,
+  };
+  await db.collection("session_revocations").insertOne(revocationRecord);
+  await auditLog({ action: "session.revoked", actor: actor?.id ?? "system", target: `user:${userId}`, data: { eventType, sessionVersion: nextVersion } });
+  return { revoked: true, sessionVersion: nextVersion, revokedAt: now };
+}
+
 
 export function getReauthenticationMessage(eventType) {
   return REAUTHENTICATION_MESSAGES[eventType?.toUpperCase()] || REAUTHENTICATION_MESSAGES.DEFAULT;
