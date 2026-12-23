@@ -20,6 +20,7 @@
  */
 
 import { CATALOG_MIGRATIONS, CURRENT_CATALOG_VERSION } from "../migrations/catalogMigrationFramework.js";
+import { PROFILE_MIGRATIONS, PROFILE_SCHEMA_LATEST, PROFILE_SCHEMA_MIN } from "../migrations/profileSchemaVersions.js";
 
 // Clients ask for a record shape with this request header; the server echoes
 // the version it served back in the same header plus the current latest.
@@ -77,6 +78,14 @@ registerRecordSchema("materials", {
   min: 1,
   latest: CURRENT_CATALOG_VERSION,
   migrations: CATALOG_MIGRATIONS,
+});
+
+// Creator profiles: the dual-wallet migration (#747) is the authority (#1234).
+registerRecordSchema("users", {
+  collection: "users",
+  min: PROFILE_SCHEMA_MIN,
+  latest: PROFILE_SCHEMA_LATEST,
+  migrations: PROFILE_MIGRATIONS,
 });
 
 export function normalizeSchemaVersion(value, { defaultVersion = 1, collection, schema } = {}) {
