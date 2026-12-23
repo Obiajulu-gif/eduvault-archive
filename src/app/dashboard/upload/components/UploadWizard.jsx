@@ -144,8 +144,14 @@ export default function UploadWizard() {
     currentStep,
   };
 
-  const { status: draftStatus, lastSavedAt, error: draftError, clear: clearDraft } =
-    useDraftAutosave({
+  const {
+    status: draftStatus,
+    lastSavedAt,
+    error: draftError,
+    clear: clearDraft,
+    conflict: draftConflict,
+    resolveConflict: resolveDraftConflict,
+  } = useDraftAutosave({
       draftId: address ? `creator-material:${address}` : "creator-material:anonymous",
       value: draftValue,
       endpoint: "/api/creator/materials/draft",
@@ -492,6 +498,30 @@ export default function UploadWizard() {
             <p className="text-xs text-red-600">
               Could not save draft: {draftError || "unknown error"}. Your latest changes are kept in this browser.
             </p>
+          )}
+          {draftStatus === "conflict" && draftConflict && (
+            <div className="text-xs text-amber-700" role="alert">
+              <p>
+                This draft was also changed in another tab ({draftConflict.fields.join(", ")}). Choose which
+                version to keep; nothing is overwritten until you do.
+              </p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  type="button"
+                  className="rounded border border-amber-600 px-2 py-1"
+                  onClick={() => resolveDraftConflict("local")}
+                >
+                  Keep my changes
+                </button>
+                <button
+                  type="button"
+                  className="rounded border border-gray-400 px-2 py-1"
+                  onClick={() => resolveDraftConflict("remote")}
+                >
+                  Use other tab&apos;s version
+                </button>
+              </div>
+            </div>
           )}
           {(draftStatus === "idle" || draftStatus === "restoring") && (
             <p className="text-xs text-gray-400">Your draft is saved automatically as you type.</p>

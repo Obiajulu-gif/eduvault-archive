@@ -1,0 +1,9 @@
+{
+  "_id": "compat-matrix-user-v1",
+  "schemaVersion": 1,
+  "walletAddress": "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN7",
+  "walletAddressLower": "gaazi4tcr3ty5ojhctjc2a4qsy6cjwjh5iajtgkin2er7lbnvkoccwn7",
+  "role": "learner",
+  "name": "Fixture Stellar Learner",
+  "createdAt": "2025-07-01T00:00:00.000Z"
+}
