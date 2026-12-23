@@ -25,6 +25,7 @@
     "test:contracts": "hardhat test",
     "test:integration": "vitest run test/integration",
     "test:backend": "npx -y tsx --test tests/backend/*.test.mjs",
+    "test:contributor-reliability": "npx -y tsx --test tests/backend/failure-fixtures.test.mjs tests/backend/resource-budgets.test.mjs tests/backend/field-authorization.test.mjs tests/backend/projection-reconciler.test.mjs",
     "test:fuzz": "npx tsx --test tests/backend/fuzz.test.mjs",
     "test:concurrency": "vitest run test/concurrency",
     "audit:deps": "npm audit --audit-level=critical",
