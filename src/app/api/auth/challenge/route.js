@@ -9,7 +9,11 @@ import { canonicalizeChallengeParams } from "@/lib/auth/canonicalization";
 export async function GET(request) {
   return withApiHardening(
     request,
-    { route: "auth-challenge", rateLimit: { limit: 20, windowMs: 60_000 } },
+    {
+      route: "auth-challenge",
+      rateLimit: { limit: 20, windowMs: 60_000 },
+      tieredRateLimit: "auth",
+    },
     async () => {
       try {
         const { searchParams } = new URL(request.url);

@@ -1,109 +1,87 @@
 /**
  * Route protection proxy — Next.js 16+ convention.
  *
- * Replaces the deprecated `src/middleware.js` convention.
- * Handles both rate limiting for API routes and auth protection
- * for dashboard routes.
+ * Enforces tiered rate limiting + abuse monitoring on sensitive API routes
+ * (uploads, registration/profile onboarding, auth, marketplace) and JWT
+ * protection on dashboard routes.
  */
 import { NextResponse } from "next/server";
 import { isProtectedDashboardPath, verifyDashboardToken } from "@/lib/auth/session";
+import {
+  buildRateLimitExceededResponse,
+  buildRateLimitHeaders,
+  evaluateSensitiveRateLimit,
+} from "@/lib/api/sensitiveRateLimit";
 import { logger } from "@/lib/logger";
-import { slidingWindowRateLimit } from "@/lib/rateLimit";
 
-/**
- * Per-route rate limit rules.
- */
-const RATE_LIMIT_RULES = [
+export const PROXY_RATE_LIMIT_RULES = [
   {
-    pattern: /^\/api\/(market-materials|subjects)(\/|$)/,
-    limit: 100,
-    windowMs: 60_000,
-    label: "marketplace",
+    pattern: /^\/api\/(upload|materials\/upload|materials\/bulk-upload|creator\/materials)(\/|$)/,
+    policy: "upload",
+    label: "proxy:upload",
   },
   {
-    pattern: /^\/api\/(upload|creator\/materials)(\/|$)/,
-    limit: 5,
-    windowMs: 60 * 60_000,
-    label: "upload",
+    pattern: /^\/api\/(profile|creator\/profile)(\/|$)/,
+    methods: new Set(["POST", "PUT", "PATCH", "DELETE"]),
+    policy: "registration",
+    label: "proxy:registration",
   },
   {
     pattern: /^\/api\/auth\//,
-    limit: 20,
-    windowMs: 60_000,
-    label: "auth",
+    policy: "auth",
+    label: "proxy:auth",
+  },
+  {
+    pattern: /^\/api\/(market-materials|subjects)(\/|$)/,
+    policy: "marketplace",
+    label: "proxy:marketplace",
   },
 ];
 
-function clientIp(request) {
-  return (
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ||
-    request.headers.get("x-real-ip") ||
-    "anonymous"
-  );
-}
-
-function applyRateLimiting(request) {
+export async function applyRateLimiting(request, options = {}) {
   const { pathname } = request.nextUrl;
-  const ip = clientIp(request);
+  const method = (request.method || "GET").toUpperCase();
 
-  for (const rule of RATE_LIMIT_RULES) {
+  for (const rule of PROXY_RATE_LIMIT_RULES) {
     if (!rule.pattern.test(pathname)) continue;
+    if (rule.methods && !rule.methods.has(method)) continue;
 
-    const result = slidingWindowRateLimit(`${rule.label}:${ip}`, {
-      limit: rule.limit,
-      windowMs: rule.windowMs,
+    const decision = await evaluateSensitiveRateLimit(request, {
+      ...options,
+      route: rule.label,
+      policy: rule.policy,
     });
-
-    const rateLimitHeaders = {
-      "X-RateLimit-Limit": String(result.limit),
-      "X-RateLimit-Remaining": String(result.remaining),
-      "X-RateLimit-Reset": String(result.resetAt),
-    };
-
-    if (!result.allowed) {
-      return new NextResponse(
-        JSON.stringify({
-          type: "about:blank",
-          title: "Too Many Requests",
-          status: 429,
-          detail: `Rate limit exceeded. Please retry after ${result.retryAfter} seconds.`,
-          instance: pathname,
-        }),
-        {
-          status: 429,
-          headers: {
-            "Content-Type": "application/problem+json",
-            "Retry-After": String(result.retryAfter),
-            ...rateLimitHeaders,
-          },
-        }
-      );
+    if (!decision.allowed) {
+      return buildRateLimitExceededResponse(decision, pathname);
     }
 
-    // Pass through with rate limit info headers
     const response = NextResponse.next();
-    Object.entries(rateLimitHeaders).forEach(([k, v]) => response.headers.set(k, v));
+    for (const [k, v] of Object.entries(buildRateLimitHeaders(decision))) {
+      response.headers.set(k, v);
+    }
     return response;
   }
 
   return null;
 }
-
 export async function proxy(req) {
-  // ── Rate limiting for API routes ────────────────────────────────────────
-  const rateLimitResponse = applyRateLimiting(req);
+  // ── Tiered rate limiting & monitoring for sensitive API routes ──────────
+  const rateLimitResponse = await applyRateLimiting(req);
   if (rateLimitResponse) return rateLimitResponse;
 
   // ── Dashboard auth protection ───────────────────────────────────────────
   const token = req.cookies.get("auth_token")?.value;
   const { pathname } = req.nextUrl;
 
-  logger.info({
-    method: req.method,
-    url: req.url,
-    pathname,
-    timestamp: new Date().toISOString()
-  }, 'Incoming request');
+  logger.info(
+    {
+      method: req.method,
+      url: req.url,
+      pathname,
+      timestamp: new Date().toISOString(),
+    },
+    "Incoming request"
+  );
 
   if (!isProtectedDashboardPath(pathname)) {
     return NextResponse.next();

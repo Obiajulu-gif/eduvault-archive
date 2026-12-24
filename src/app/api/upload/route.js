@@ -62,7 +62,11 @@ const RETRY_DELAY_MS = 1000
 async function handlePost(request) {
   return withApiHardening(
     request,
-    { route: 'upload', rateLimit: { limit: 20, windowMs: 60_000 } },
+    {
+      route: 'upload',
+      rateLimit: { limit: 20, windowMs: 60_000 },
+      tieredRateLimit: 'uploadBurst',
+    },
     async () => {
       try {
         const authorization = await requirePermission(request, 'creator:manage')

@@ -14,7 +14,11 @@ import { normalizeSignedPayload } from "@/lib/canonicalization";
 export async function POST(request) {
   return withApiHardening(
     request,
-    { route: "auth-verify", rateLimit: { limit: 20, windowMs: 60_000 } },
+    {
+      route: "auth-verify",
+      rateLimit: { limit: 20, windowMs: 60_000 },
+      tieredRateLimit: "auth",
+    },
     async () => {
       try {
         const body = await request.json();

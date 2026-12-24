@@ -40,7 +40,11 @@ import { assertActorQuota, consumeActorQuota, UserQuotaError } from '@/lib/quota
 export async function POST(request) {
   return withApiHardening(
     request,
-    { route: 'materials/upload', rateLimit: { limit: 20, windowMs: 60_000 } },
+    {
+      route: 'materials/upload',
+      rateLimit: { limit: 20, windowMs: 60_000 },
+      tieredRateLimit: 'uploadBurst',
+    },
     async () => {
       try {
         const authorization = await requirePermission(request, 'creator:manage');
