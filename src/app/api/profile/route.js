@@ -21,7 +21,11 @@ import { invalidateCatalogCache } from '@/lib/cache/redis'
 export async function POST(request) {
   return withApiHardening(
     request,
-    { route: "profile", rateLimit: { limit: 30, windowMs: 60_000 } },
+    {
+      route: "profile",
+      rateLimit: { limit: 30, windowMs: 60_000 },
+      tieredRateLimit: "registration",
+    },
     async () => {
   try {
     const profile = validateProfilePayload(await request.json());

@@ -43,7 +43,14 @@ const ALLOWED_FILE_TYPES = [
 export async function POST(request) {
   return withApiHardening(
     request,
-    { route: 'materials/bulk-upload', rateLimit: { limit: 10, windowMs: 60_000 } },
+    {
+      route: 'materials/bulk-upload',
+      rateLimit: { limit: 10, windowMs: 60_000 },
+      tieredRateLimit: {
+        policy: 'uploadBurst',
+        limits: { anonymous: 2, authenticated: 5, creator: 15 },
+      },
+    },
     async () => {
       try {
         const authorization = await requirePermission(request, 'creator:manage')

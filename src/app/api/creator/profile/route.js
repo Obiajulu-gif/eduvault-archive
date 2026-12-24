@@ -1,10 +1,15 @@
 import { NextResponse } from "next/server";
 import { getDb } from "@/lib/mongodb";
 import { requirePermission, sanitizeString } from "@/lib/api/auth";
+import { withSensitiveRateLimit } from "@/lib/api/sensitiveRateLimit";
 
 export const dynamic = "force-dynamic";
 
 export async function POST(request) {
+  return withSensitiveRateLimit(
+    request,
+    { route: "creator/profile", policy: "registration" },
+    async () => {
   try {
     const authorization = await requirePermission(request, "creator:manage");
     if (!authorization.ok) {
@@ -36,6 +41,8 @@ export async function POST(request) {
   } catch (error) {
     return NextResponse.json({ error: error.message || "Failed to update creator profile cover" }, { status: 500 });
   }
+    }
+  );
 }
 
 export async function GET(request) {

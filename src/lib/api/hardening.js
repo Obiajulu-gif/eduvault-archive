@@ -1,5 +1,6 @@
 import { auditLog } from "./audit";
 import { slidingWindowRateLimit } from "./rateLimit";
+import { withSensitiveRateLimit } from "./sensitiveRateLimit.js";
 import { clientKey } from "./clientKey.mjs";
 import { downloadBurstController, extractClientIp } from "@/lib/downloads/downloadBurstTelemetry";
 import { ValidationError } from "./validation";
@@ -33,6 +34,15 @@ export async function withApiErrorHandling(request, options, handler) {
 export async function withApiHardening(request, options, handler) {
   const route = options.route;
   const method = request.method || "GET";
+  if (options.tieredRateLimit) {
+    const tieredConfig =
+      typeof options.tieredRateLimit === "string"
+        ? { route, policy: options.tieredRateLimit }
+        : { route, ...options.tieredRateLimit };
+    return withSensitiveRateLimit(request, tieredConfig, () =>
+      withApiErrorHandling(request, options, handler)
+    );
+  }
   const rateLimit = await slidingWindowRateLimit(`${route}:${method}:${clientKey(request)}`, options.rateLimit);
 
   if (!rateLimit.allowed) {
