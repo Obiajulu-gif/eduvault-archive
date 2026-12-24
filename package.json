@@ -52,6 +52,7 @@
     "audit:verify-receipt": "node scripts/verify-audit-receipt.mjs",
     "drift:events": "node scripts/detect-event-drift.mjs --dry-run",
     "recovery:checks": "node scripts/incident-recovery-checks.mjs --dry-run",
+    "verify:runbooks": "node scripts/verify-incident-runbooks.mjs --dry-run",
     "orphan:repair": "node scripts/orphan-repair.mjs",
     "orphan:repair:dry": "node scripts/orphan-repair.mjs --dry-run",
     "repair:search": "node scripts/repair-search-index.mjs",
